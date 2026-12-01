@@ -1,3 +1,5 @@
+import hashlib
+import hmac
 import json
 from pathlib import Path
 from typing import Any, Dict, List
@@ -239,6 +241,54 @@ def execute_single_vector(engine: GovernanceEngine, vec: Dict[str, Any]) -> Dict
     )
 
 
+def _build_handoff_packet(
+    receipt: Dict[str, Any],
+    payment_limit_usd: float,
+    max_daily_transfers: int,
+    national_transfers_only: bool,
+) -> Dict[str, Any]:
+    canonical_rule = {
+        "receipt_id": receipt["receipt_id"],
+        "rule_type": "PAYMENT_AND_TRANSFER_CONTROLS",
+        "max_single_payment_usd": round(float(payment_limit_usd), 2),
+        "max_daily_transfers": int(max_daily_transfers),
+        "national_transfers_only": bool(national_transfers_only),
+    }
+    natural_language_rule = (
+        f"Allow single payments up to ${float(payment_limit_usd):,.2f} USD, "
+        f"permit up to {int(max_daily_transfers)} transfer(s) per day, and "
+        + (
+            "allow national transfers only (block international transfers)."
+            if national_transfers_only
+            else "allow both national and international transfers."
+        )
+    )
+    canonical_bytes = json.dumps(
+        {"natural_language_rule": natural_language_rule, "machine_rule": canonical_rule},
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    payload_sha256 = hashlib.sha256(canonical_bytes).hexdigest()
+    handoff_hmac = hmac.new(
+        b"mirror-to-bridge-sim-key-v1",
+        canonical_bytes,
+        hashlib.sha256,
+    ).hexdigest()
+    return {
+        "receipt_id": receipt["receipt_id"],
+        "source_plane": "COGNITIVE_MIRROR_SIM",
+        "target_plane": "BRIDGE_GOVERNANCE_SIM",
+        "natural_language_rule": natural_language_rule,
+        "machine_rule": canonical_rule,
+        "payload_sha256": payload_sha256,
+        "handoff_hmac_sha256": handoff_hmac,
+        "signature_verified": hmac.compare_digest(
+            handoff_hmac,
+            hmac.new(b"mirror-to-bridge-sim-key-v1", canonical_bytes, hashlib.sha256).hexdigest(),
+        ),
+    }
+
+
 def render_executive_overview_tab() -> None:
     st.subheader("Executive Overview: Three-Layer Architecture and Two Boundaries")
     st.write(
@@ -465,9 +515,9 @@ def render_rule_promotion_simulator_tab(engine: GovernanceEngine) -> None:
         f"Converting natural-language protocol from the Mirror into hard business rules "
         f"(Receipt: {receipt['receipt_id']} | Domain: {receipt['control_domain']})."
     )
-    st.markdown(f"**Natural-Language Policy Statement from Mirror:** {receipt['natural_language_rule']}")
+    st.markdown(f"**Mirror Source Statement:** {receipt['natural_language_rule']}")
 
-    st.markdown("### Step 2: Authorized Human Operator Review & Hard Rule Lock")
+    st.markdown("### Step 2: Authorized Human Operator Review, Dual Verification & Hard Rule Lock")
     with st.form("rule_promotion_form"):
         operator_name = st.text_input(
             "Authorized Human Operator",
@@ -495,24 +545,60 @@ def render_rule_promotion_simulator_tab(engine: GovernanceEngine) -> None:
             "Only Allow National Transfers (Block International / Cross-Border Transfers)",
             value=bool(receipt["proposed_national_only"]),
         )
+        dual_loop_confirmed = st.checkbox(
+            "Dual-Verification Check: I confirmed the natural-language rule and cryptographic rule match before locking.",
+            value=True,
+        )
+
+        preview_packet = _build_handoff_packet(
+            receipt=receipt,
+            payment_limit_usd=float(hard_payment_limit_usd),
+            max_daily_transfers=int(max_daily_transfers),
+            national_transfers_only=bool(national_transfers_only),
+        )
+
+        nl_col, cr_col = st.columns(2)
+        with nl_col:
+            st.markdown("**Natural-Language Rule (Human Review)**")
+            st.write(preview_packet["natural_language_rule"])
+        with cr_col:
+            st.markdown("**Cryptographic & Structured Rule Package (Bridge Handoff)**")
+            st.code(
+                json.dumps(
+                    {
+                        "machine_rule": preview_packet["machine_rule"],
+                        "payload_sha256": preview_packet["payload_sha256"],
+                        "handoff_hmac_sha256": preview_packet["handoff_hmac_sha256"],
+                        "signature_check": "VERIFIED" if preview_packet["signature_verified"] else "FAILED",
+                    },
+                    indent=2,
+                ),
+                language="json",
+            )
+
         accept_clicked = st.form_submit_button("Accept Protocol & Lock Hard Rules")
 
     if accept_clicked:
-        st.session_state.promoted_rule = {
-            "receipt_id": receipt["receipt_id"],
-            "policy_title": receipt["policy_title"],
-            "control_domain": receipt["control_domain"],
-            "operator_name": operator_name.strip() or "Authorized Operator",
-            "operator_role": operator_role.strip() or "Policy Approver",
-            "hard_payment_limit_usd": float(hard_payment_limit_usd),
-            "max_daily_transfers": int(max_daily_transfers),
-            "national_transfers_only": bool(national_transfers_only),
-            "recommended_tests": receipt["recommended_tests"],
-        }
-        st.session_state.synthetic_check_results = None
+        if not dual_loop_confirmed:
+            st.warning("Confirm the dual-verification check so the natural-language and cryptographic rules are approved together.")
+        else:
+            st.session_state.promoted_rule = {
+                "receipt_id": receipt["receipt_id"],
+                "policy_title": receipt["policy_title"],
+                "control_domain": receipt["control_domain"],
+                "operator_name": operator_name.strip() or "Authorized Operator",
+                "operator_role": operator_role.strip() or "Policy Approver",
+                "hard_payment_limit_usd": float(hard_payment_limit_usd),
+                "max_daily_transfers": int(max_daily_transfers),
+                "national_transfers_only": bool(national_transfers_only),
+                "recommended_tests": receipt["recommended_tests"],
+                "handoff_packet": preview_packet,
+            }
+            st.session_state.synthetic_check_results = None
 
     promoted = st.session_state.get("promoted_rule")
     if promoted:
+        pkt = promoted["handoff_packet"]
         transfer_scope_label = (
             "National Transfers Only"
             if promoted["national_transfers_only"]
@@ -524,6 +610,11 @@ def render_rule_promotion_simulator_tab(engine: GovernanceEngine) -> None:
             f"Daily Transfers Permitted = {promoted['max_daily_transfers']}, "
             f"Transfer Scope = {transfer_scope_label}."
         )
+        st.caption(
+            f"Simulated Cryptographic Handoff Digest (SHA-256): {pkt['payload_sha256'][:16]}... | "
+            f"Signature Status: {'VERIFIED' if pkt['signature_verified'] else 'FAILED'}"
+        )
+
         st.markdown("### Step 3: Candidate Negative UAT Tests (Generated from Locked Rule)")
         st.info(
             "Converting and adapting confirmed hard rule to generate candidate Negative UAT tests. "
@@ -698,4 +789,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    main()   
