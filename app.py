@@ -368,6 +368,23 @@ def render_executive_overview_tab() -> None:
     )
 
     st.markdown("---")
+    st.markdown("### How to Proceed to Stage 1 of the Pilot")
+    st.write(
+        "To keep integration risk low and establish clear baselines before freezing architecture, "
+        "engagements start with **Stage 1: Two-Pronged Negative UAT Assessment** scoped to a "
+        "single agreed desk and workflow:"
+    )
+    st.markdown(
+        "- **Non-Invasive Entry Assessment:** Evaluates target schema definitions and operational "
+        "boundaries without disrupting live production systems.\n"
+        "- **Prong 1 (Policy & Content Boundary):** Tests resilience against prompt injection, policy "
+        "contradictions, boundary escalation, and schema compliance.\n"
+        "- **Prong 2 (Execution & State Boundary):** Stress-tests distributed failure modes including "
+        "post-commit timeouts, dropped acknowledgements, network partitions, and duplicate commit retries.\n"
+        "- **Path to Single-Desk Pilot:** Results from Stage 1 help define scope boundaries, operator roles, "
+        "shadow-mode baselines, and go/no-go criteria ahead of a bounded single-desk pilot."
+    )
+    st.markdown("---")
     st.markdown("### Foundation and Architecture Attribution")
     st.markdown(
         "**Maksim Barziankou (Core Foundation & Architecture):** Design frameworks and proprietary "
