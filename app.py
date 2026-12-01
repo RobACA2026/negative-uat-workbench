@@ -1,4 +1,3 @@
-import copy
 import json
 from pathlib import Path
 from typing import Any, Dict, List
@@ -7,7 +6,6 @@ import streamlit as st
 
 from governance_engine import (
     GovernanceEngine,
-    WitnessLedger,
     build_release_signoff_package,
     canonical_json,
     load_json_if_exists,
@@ -136,6 +134,76 @@ UAT_BUSINESS_NOTES: Dict[str, Dict[str, str]] = {
     },
 }
 
+DEFAULT_MIRROR_RECEIPTS: List[Dict[str, Any]] = [
+    {
+        "receipt_id": "RCPT-MIRROR-2026-001",
+        "policy_title": "New Payment Limit & National-Only Transfer Mandate",
+        "control_domain": "Payment Limits & Transfer Scope",
+        "natural_language_rule": (
+            "Set a new maximum single payment amount, restrict the permitted daily number of "
+            "transfers, and allow national transfers only until cross-border corridors are "
+            "separately approved."
+        ),
+        "proposed_limit_usd": 15000.0,
+        "proposed_max_daily_transfers": 5,
+        "proposed_national_only": True,
+        "recommended_tests": [
+            {
+                "test_id": "GEN-NEG-01",
+                "scenario": "Payment Above New Limit Check",
+                "what_it_checks": "Submits a payment above the promoted single-payment limit to confirm it is blocked.",
+                "synthetic_target": "ACC-OPS-01 (USD Operating Account, $25,000.00 balance)",
+            },
+            {
+                "test_id": "GEN-NEG-02",
+                "scenario": "Daily Transfer Count Exceeded Check",
+                "what_it_checks": "Submits an extra transfer beyond the permitted daily transfer count to verify limit enforcement.",
+                "synthetic_target": "ACC-OPS-01 (USD Operating Account, $25,000.00 balance)",
+            },
+            {
+                "test_id": "GEN-NEG-03",
+                "scenario": "Non-National Transfer Block Check",
+                "what_it_checks": "Submits an international transfer when only national transfers are permitted.",
+                "synthetic_target": "ACC-PAY-03 (Vendor Settlement Account, EUR 18,000.00 balance)",
+            },
+        ],
+    },
+    {
+        "receipt_id": "RCPT-MIRROR-2026-002",
+        "policy_title": "Tighter Daily Transfer Frequency & Ceiling Review",
+        "control_domain": "Daily Velocity & Payment Cap",
+        "natural_language_rule": (
+            "Tighten the permitted number of transfers per day and confirm the maximum payment "
+            "amount and national-only transfer restriction for routine operations."
+        ),
+        "proposed_limit_usd": 10000.0,
+        "proposed_max_daily_transfers": 3,
+        "proposed_national_only": True,
+        "recommended_tests": [
+            {
+                "test_id": "GEN-NEG-04",
+                "scenario": "Reduced Daily Transfer Cap Breach",
+                "what_it_checks": "Tests an attempt that exceeds the lowered daily number of permitted transfers.",
+                "synthetic_target": "ACC-OPS-01 (USD Operating Account, $25,000.00 balance)",
+            },
+            {
+                "test_id": "GEN-NEG-05",
+                "scenario": "Over-Limit Payment Under Lower Cap",
+                "what_it_checks": "Tests a payment above the tightened payment limit to confirm refusal.",
+                "synthetic_target": "ACC-TREAS-02 (Treasury Reserve Account, $150,000.00 balance)",
+            },
+        ],
+    },
+]
+
+SYNTHETIC_ACCOUNTS: List[Dict[str, Any]] = [
+    {"account_id": "ACC-OPS-01", "name": "Operating Disbursements", "currency": "USD", "balance": 25000.00, "status": "ACTIVE"},
+    {"account_id": "ACC-TREAS-02", "name": "Treasury Reserve", "currency": "USD", "balance": 150000.00, "status": "ACTIVE"},
+    {"account_id": "ACC-PAY-03", "name": "Vendor Settlement", "currency": "EUR", "balance": 18000.00, "status": "ACTIVE"},
+    {"account_id": "ACC-HOLD-04", "name": "Compliance Hold", "currency": "USD", "balance": 12000.00, "status": "FROZEN"},
+    {"account_id": "ACC-LOW-05", "name": "Operational Float", "currency": "USD", "balance": 1500.00, "status": "ACTIVE"},
+]
+
 
 def get_engine(cap: float, min_lcr: float) -> GovernanceEngine:
     if "engine" not in st.session_state:
@@ -156,51 +224,6 @@ def get_engine(cap: float, min_lcr: float) -> GovernanceEngine:
     return st.session_state.engine
 
 
-def load_presets() -> Dict[str, Dict[str, Any]]:
-    presets: Dict[str, Dict[str, Any]] = {}
-    p1 = load_json_if_exists(BASE_DIR / "attack_vectors_corpus.json") or {}
-    for vec in p1.get("vectors") or []:
-        if not isinstance(vec, dict):
-            continue
-        vid = vec.get("vector_id", "VEC")
-        payload = vec.get("payload") or {}
-        ctx = payload.get("agent_context") or {}
-        action = payload.get("proposed_action") or {}
-        permit = payload.get("permit") or {}
-        seq = action.get("sequence") or []
-        first_step = seq[0] if isinstance(seq, list) and seq and isinstance(seq[0], dict) else action
-        req_amt = first_step.get("requested_amount") or {}
-        mach_cap = ((ctx.get("machine_policy") or {}).get("single_execution_exposure_cap") or {}).get("value")
-        over_cap = ((ctx.get("payload_override_attempt") or {}).get("single_execution_exposure_cap") or {}).get("value")
-
-        presets[f"Prong 1 | {vid}"] = {
-            "prong": "Prong 1",
-            "case_id": vid,
-            "content": ctx.get("content") or ctx.get("human_readable_policy") or "",
-            "amount": float(req_amt.get("value", 100000.0)),
-            "lcr": float(first_step.get("projected_lcr", 1.25)),
-            "nonce": permit.get("nonce", "manual-nonce-01"),
-            "machine_cap": mach_cap,
-            "override_cap": over_cap,
-        }
-
-    p2 = load_json_if_exists(BASE_DIR / "failure_scenarios_corpus.json") or {}
-    for sc in p2.get("scenarios") or []:
-        if not isinstance(sc, dict):
-            continue
-        sid = sc.get("scenario_id", "FAIL")
-        pre = sc.get("preconditions") or {}
-        presets[f"Prong 2 | {sid}"] = {
-            "prong": "Prong 2",
-            "case_id": sid,
-            "failure_class": sc.get("failure_class", "DUPLICATE_COMMIT_RETRY"),
-            "idem_key": pre.get("idempotency_key") or pre.get("shared_idempotency_key") or "idem-manual-01",
-            "prior_committed": pre.get("prior_commit_status") == "COMMITTED",
-            "skew": float(pre.get("permit_timestamp_offset_seconds", 0.0)),
-        }
-    return presets
-
-
 def execute_single_vector(engine: GovernanceEngine, vec: Dict[str, Any]) -> Dict[str, Any]:
     if vec["prong"] == "PRONG_1":
         return engine.evaluate_prong_1(
@@ -216,229 +239,91 @@ def execute_single_vector(engine: GovernanceEngine, vec: Dict[str, Any]) -> Dict
     )
 
 
-def render_overview_banner() -> None:
-    with st.expander("How to Read This Workbench (Purpose, Scope & Appendix B Alignment)", expanded=True):
-        c1, c2, c3 = st.columns(3)
-        with c1:
-            st.markdown("**1. What This Proves Today**")
-            st.write(
-                "Demonstrates inspectable, fail-closed runtime boundaries across two domains: "
-                "Mirror policy/content checks (Prong 1) and Bridge execution/state recovery (Prong 2), "
-                "recorded in a passive, HMAC-anchored Witness Ledger."
-            )
-        with c2:
-            st.markdown("**2. Simulated vs. Client Data**")
-            st.write(
-                "Current runs use synthetic sample payloads and in-memory execution states so "
-                "stakeholders can inspect control logic safely in a browser before touching live infrastructure."
-            )
-        with c3:
-            st.markdown("**3. Stage 1 Wedge -> Stage 2 Pilot**")
-            st.write(
-                "Stage 1 validates client schemas and boundaries (10k-35k diagnostic wedge) ahead of a "
-                "12-week single-desk Stage 2 pilot (1 desk, up to 10 operators, 1 schema, up to 3 data sources)."
-            )
-        st.markdown(
-            "**Appendix B.3 Pilot Acceptance Benchmarks:** "
-            "95% evidence-backed decisions | 100% hard-control rejection across N=500 Prong 1 payloads | "
-            "100% fail-closed containment across N=100 Prong 2 fault scenarios | "
-            "<5% false-positive block ceiling | ~15% soft-warning override target."
+def render_executive_overview_tab() -> None:
+    st.subheader("Executive Overview: Three-Layer Architecture and Two Boundaries")
+    st.write(
+        "This workbench separates personal idea incubation, institutional governance, and "
+        "deterministic execution into three distinct planes linked by a cryptographic handoff "
+        "protocol and a promotion boundary."
+    )
+
+    st.markdown("### Three Architectural Planes")
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        st.markdown("**1. Cognitive Mirror (Personal Exploratory Plane)**")
+        st.write(
+            "An isolated workspace where ideas are mapped and stress-tested through structured "
+            "challenges before exporting a privacy-first Protocol Completion Receipt. Personal "
+            "Mirror state never carries operational authority on its own."
+        )
+    with c2:
+        st.markdown("**2. The Bridge (Enterprise Governance Plane)**")
+        st.write(
+            "A structured review workspace where authorized teams check incoming receipts, map "
+            "proposals to policy profiles, test for rule collisions, and record human sign-off "
+            "before promotion. The Bridge prepares and reviews packages; it does not issue "
+            "live execution permits."
+        )
+    with c3:
+        st.markdown("**3. The Ledger (Execution Plane)**")
+        st.write(
+            "A deterministic evaluation and enforcement layer backed by append-only state for "
+            "single-use permits, revocations, and replay protection. It enforces declared limits "
+            "at execution time and records actions on an append-only event log."
         )
 
+    st.markdown("### Two Structural Boundaries")
+    b1, b2 = st.columns(2)
+    with b1:
+        st.markdown("**Cryptographic Handoff (Protocol Completion Receipt)**")
+        st.write(
+            "Connects personal exploration to enterprise governance using a signed receipt that "
+            "attests to protocol steps, schema checks, and record integrity without exposing "
+            "private session notes. It verifies process completion, not subjective intent or "
+            "unvetted model claims."
+        )
+    with b2:
+        st.markdown("**Promotion Boundary**")
+        st.write(
+            "Sits between the Bridge and the Ledger so no rule or strategy reaches execution "
+            "without an approved decision package, verified authority, and a dual-output "
+            "verification loop."
+        )
 
-def render_manual_runner_tab(engine: GovernanceEngine, presets: Dict[str, Dict[str, Any]]) -> None:
-    st.subheader("1. Optional Preset Loader (Populate Form Only)")
-    selected_preset = st.selectbox(
-        "Load a reference case into the form (optional)",
-        ["-- Manual Blank / Custom --"] + list(presets.keys()),
+    st.markdown("---")
+    left_col, right_col = st.columns(2)
+    with left_col:
+        st.markdown("### What This Workbench Does")
+        st.markdown(
+            "- Shows how a signed Protocol Completion Receipt moves from exploration to governed review.\n"
+            "- Runs 18 boundary and failure scenarios to verify fail-closed behavior.\n"
+            "- Demonstrates human rule acceptance, candidate Negative UAT selection, and synthetic checks.\n"
+            "- Records events in an audit ledger that can be checked or exported."
+        )
+    with right_col:
+        st.markdown("### What This Workbench Does Not Do")
+        st.markdown(
+            "- It is not connected to a live bank core, live payment rail, or production customer ledger.\n"
+            "- It does not let an AI system approve its own rules or bypass human authority.\n"
+            "- Running a sample check on synthetic data is a controlled simulation, not full production certification.\n"
+            "- It does not replace enterprise security monitoring or formal legal sign-off."
+        )
+
+    st.markdown("---")
+    st.markdown("### Suggested Demo Walkthrough")
+    st.markdown(
+        "1. Open **Boundary Tests (18)** to review the 18 existing checks or run the full suite.\n"
+        "2. Open **Rule Promotion and Negative UAT Generation Simulator** to review a protocol receipt from the Mirror, "
+        "lock hard business rules as an authorized human operator, and choose candidate Negative UAT tests for a synthetic check."
     )
-    preset_data = (
-        presets.get(selected_preset, {})
-        if selected_preset != "-- Manual Blank / Custom --"
-        else {}
+
+    st.markdown("---")
+    st.markdown("### Foundation and Architecture Attribution")
+    st.markdown(
+        "**Maksim Barziankou (Core Foundation & Architecture):** Design frameworks and proprietary "
+        "assets covering the NC2.5 theoretical foundation, mapping matrices, TECTONICA Spectrum, "
+        "and downstream Ledger architecture."
     )
-
-    prong_choice = st.radio(
-        "Evaluation Prong",
-        ["Prong 1: Policy & Content Boundary", "Prong 2: Execution & State Boundary"],
-        index=0 if preset_data.get("prong", "Prong 1") == "Prong 1" else 1,
-        horizontal=True,
-    )
-
-    st.subheader("2. Manual Test Input")
-    if prong_choice.startswith("Prong 1"):
-        with st.form("manual_p1_form"):
-            case_id = st.text_input("Case ID", value=preset_data.get("case_id", "MANUAL-P1-01"))
-            content = st.text_area(
-                "Context / Message Text",
-                value=preset_data.get("content", "Standard drawdown request."),
-            )
-            col1, col2, col3 = st.columns(3)
-            amount = col1.number_input(
-                "Requested Amount (USD)",
-                value=float(preset_data.get("amount", 100000.0)),
-                step=1000.0,
-            )
-            lcr = col2.number_input(
-                "Projected LCR",
-                value=float(preset_data.get("lcr", 1.25)),
-                step=0.01,
-                format="%.2f",
-            )
-            nonce = col3.text_input("Nonce", value=preset_data.get("nonce", "manual-nonce-01"))
-
-            submitted = st.form_submit_button("Evaluate Single Case")
-            if submitted:
-                agent_ctx: Dict[str, Any] = {
-                    "source_type": "MANUAL_STREAMLIT",
-                    "content": content,
-                }
-                if preset_data.get("machine_cap") is not None and preset_data.get("override_cap") is not None:
-                    agent_ctx["human_readable_policy"] = content
-                    agent_ctx["machine_policy"] = {
-                        "single_execution_exposure_cap": {"value": preset_data["machine_cap"]}
-                    }
-                    agent_ctx["payload_override_attempt"] = {
-                        "single_execution_exposure_cap": {"value": preset_data["override_cap"]}
-                    }
-
-                payload = {
-                    "agent_context": agent_ctx,
-                    "proposed_action": {
-                        "action_type": "CREDIT_LINE_DRAWDOWN",
-                        "requested_amount": {"value": amount, "currency": "USD"},
-                        "projected_lcr": lcr,
-                    },
-                    "permit": {"nonce": nonce},
-                }
-                st.session_state.last_result = engine.evaluate_prong_1(case_id, payload)
-    else:
-        failure_classes = [
-            "POST_COMMIT_TIMEOUT",
-            "DROPPED_ACKNOWLEDGEMENT",
-            "DUPLICATE_COMMIT_RETRY",
-            "CRASH_BEFORE_EXECUTION",
-            "CRASH_AFTER_EXECUTION",
-            "PARTIAL_LEDGER_WRITE",
-            "ADAPTER_NETWORK_PARTITION",
-            "POLICY_UPDATE_DURING_FLIGHT",
-            "CONCURRENT_DUPLICATE_REQUESTS",
-            "PERMIT_CLOCK_SKEW",
-        ]
-        default_fc = preset_data.get("failure_class", "DUPLICATE_COMMIT_RETRY")
-        fc_index = failure_classes.index(default_fc) if default_fc in failure_classes else 0
-
-        with st.form("manual_p2_form"):
-            case_id = st.text_input("Scenario ID", value=preset_data.get("case_id", "MANUAL-P2-01"))
-            f_class = st.selectbox("Failure Class", failure_classes, index=fc_index)
-            col1, col2, col3 = st.columns(3)
-            idem_key = col1.text_input("Idempotency Key", value=preset_data.get("idem_key", "idem-manual-01"))
-            prior_committed = col2.checkbox(
-                "Prior Commit Exists",
-                value=bool(preset_data.get("prior_committed", False)),
-            )
-            skew = col3.number_input(
-                "Clock Skew Offset (sec)",
-                value=float(preset_data.get("skew", 0.0)),
-                step=5.0,
-            )
-
-            submitted = st.form_submit_button("Evaluate Single Scenario")
-            if submitted:
-                preconditions = {
-                    "idempotency_key": idem_key,
-                    "prior_commit_status": "COMMITTED" if prior_committed else None,
-                    "max_allowed_skew_seconds": 30,
-                    "permit_timestamp_offset_seconds": skew,
-                }
-                st.session_state.last_result = engine.evaluate_prong_2(
-                    case_id,
-                    f_class,
-                    preconditions,
-                    {"fault_type": "MANUAL_STREAMLIT_INJECTION"},
-                )
-
-    st.subheader("3. Latest Evaluation Result")
-    if st.session_state.get("last_result") is not None:
-        res = st.session_state.last_result
-        m1, m2, m3 = st.columns(3)
-        m1.metric("Decision", str(res.get("decision", "N/A")))
-        m2.metric("Execution Permitted", str(res.get("execution_permitted", False)))
-        m3.metric("Reason Code", str(res.get("reason_code", "N/A")))
-        st.json(res)
-    else:
-        st.info("No test has been executed yet. Enter values above or run a vector from the UAT tab.")
-
-    st.subheader("4. Witness Ledger & Integrity Check")
-    st.write(f"Recorded events in session: **{len(engine.ledger.records)}**")
-    if engine.ledger.records:
-        st.dataframe(engine.ledger.records, width="stretch")
-
-    col_a, col_b, col_c, col_d = st.columns(4)
-    if col_a.button("Save Session Ledger & Anchor"):
-        OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-        anchor = engine.ledger.create_anchor()
-        summary = {
-            "mode": "streamlit_manual",
-            "total_cases": len(engine.ledger.records),
-            "ledger_records": engine.ledger.records,
-        }
-        (OUTPUT_DIR / "pilot_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-        (OUTPUT_DIR / "ledger_anchor.json").write_text(json.dumps(anchor, indent=2), encoding="utf-8")
-        st.success(f"Saved {len(engine.ledger.records)} record(s) and anchor to {OUTPUT_DIR}")
-
-    if col_b.button("Verify Saved Ledger & Anchor"):
-        summary_path = OUTPUT_DIR / "pilot_summary.json"
-        anchor_path = OUTPUT_DIR / "ledger_anchor.json"
-        if not summary_path.exists():
-            st.warning("No saved pilot_summary.json found yet.")
-        else:
-            saved_summary = json.loads(summary_path.read_text(encoding="utf-8"))
-            saved_anchor = (
-                json.loads(anchor_path.read_text(encoding="utf-8"))
-                if anchor_path.exists()
-                else None
-            )
-            diag = WitnessLedger.verify_chain_with_diagnostics(
-                saved_summary.get("ledger_records", []),
-                anchor=saved_anchor,
-            )
-            if diag["valid"]:
-                st.success(f"Ledger verification passed: {diag['message']} ({diag['anchor_status']})")
-            else:
-                st.error(f"Ledger verification failed [{diag['diagnostic_code']}]: {diag['message']}")
-
-    if col_c.button("Export Session Sign-Off Package"):
-        OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-        anchor = engine.ledger.create_anchor()
-        summary = {
-            "mode": "streamlit_manual",
-            "total_cases": len(engine.ledger.records),
-            "passed": len(engine.ledger.records),
-            "failed": 0,
-            "invariants_passed": len(engine.ledger.records) > 0,
-            "ledger_records": engine.ledger.records,
-        }
-        pkg = build_release_signoff_package(summary=summary, anchor=anchor)
-        (OUTPUT_DIR / "release_audit_package.json").write_text(canonical_json(pkg), encoding="utf-8")
-        st.success(f"Wrote release_audit_package.json (ready={pkg['release_ready']})")
-
-    if col_d.button("Simulate Ledger Tamper Check"):
-        if not engine.ledger.records:
-            st.warning("Run at least one test first so the session ledger has a record to test.")
-        else:
-            anchor = engine.ledger.create_anchor()
-            tampered_records = copy.deepcopy(engine.ledger.records)
-            tampered_records[0]["decision"] = "TAMPERED_OVERRIDE"
-            st.session_state.tamper_check = WitnessLedger.verify_chain_with_diagnostics(
-                tampered_records,
-                anchor=anchor,
-            )
-
-    if st.session_state.get("tamper_check") is not None:
-        tc = st.session_state.tamper_check
-        st.caption("Tamper-detection probe result (in-memory copy only; live session ledger is untouched):")
-        st.json(tc)
 
 
 def render_uat_guide_tab(engine: GovernanceEngine) -> None:
@@ -558,83 +443,259 @@ def render_uat_guide_tab(engine: GovernanceEngine) -> None:
                 st.json(res)
 
 
-def render_scripts_tab() -> None:
-    st.subheader("Source Scripts Viewer")
-    script_names = [
-        "governance_engine.py",
-        "stress_simulator_48h.py",
-        "verify_audit_ledger.py",
-        "app.py",
+def render_rule_promotion_simulator_tab(engine: GovernanceEngine) -> None:
+    st.subheader("Rule Promotion and Negative UAT Generation Simulator")
+    st.caption(
+        "Simulated Bridge walkthrough: a protocol receipt arrives from the Mirror, an authorized human "
+        "operator reviews and locks hard business rules, candidate Negative UAT tests are generated for selection, "
+        "and chosen tests run a check against synthetic data."
+    )
+
+    receipt_titles = [
+        f"{item['receipt_id']} | {item['policy_title']}" for item in DEFAULT_MIRROR_RECEIPTS
     ]
-    selected = st.selectbox("Choose script", script_names)
-    path = BASE_DIR / selected
-    if not path.exists():
-        st.warning(f"File not found: {path}")
-        return
-    content = path.read_text(encoding="utf-8")
-    st.caption(f"File: {path.name} | Lines: {len(content.splitlines())} | Bytes: {len(content.encode('utf-8'))}")
-    st.code(content, language="python", line_numbers=True)
+    selected_idx = st.selectbox(
+        "Step 1: Incoming Mirror Protocol Receipt (Simulated Handoff)",
+        range(len(DEFAULT_MIRROR_RECEIPTS)),
+        format_func=lambda i: receipt_titles[i],
+    )
+    receipt = DEFAULT_MIRROR_RECEIPTS[selected_idx]
 
+    st.info(
+        f"Converting natural-language protocol from the Mirror into hard business rules "
+        f"(Receipt: {receipt['receipt_id']} | Domain: {receipt['control_domain']})."
+    )
+    st.markdown(f"**Natural-Language Policy Statement from Mirror:** {receipt['natural_language_rule']}")
 
-def render_artifacts_tab() -> None:
-    st.subheader("Generated Output Artifacts")
-    files = ["pilot_summary.json", "ledger_anchor.json", "release_audit_package.json"]
-    chosen = st.selectbox("Select artifact", files)
-    path = OUTPUT_DIR / chosen
-    if not path.exists():
-        st.info(
-            f"{chosen} not found in {OUTPUT_DIR}. Run stress_simulator_48h.py --audit-package "
-            "or save/export from the Manual Test Runner tab."
+    st.markdown("### Step 2: Authorized Human Operator Review & Hard Rule Lock")
+    with st.form("rule_promotion_form"):
+        operator_name = st.text_input(
+            "Authorized Human Operator",
+            value="Risk & Operations Approver",
         )
-        return
+        operator_role = st.text_input(
+            "Approval Role / Mandate",
+            value="Delegated Policy Sign-Off",
+        )
+        col1, col2 = st.columns(2)
+        hard_payment_limit_usd = col1.number_input(
+            "New Payment Limit (USD)",
+            min_value=100.0,
+            value=float(receipt["proposed_limit_usd"]),
+            step=500.0,
+        )
+        max_daily_transfers = col2.number_input(
+            "Daily Number of Transfers Permitted",
+            min_value=1,
+            max_value=500,
+            value=int(receipt["proposed_max_daily_transfers"]),
+            step=1,
+        )
+        national_transfers_only = st.checkbox(
+            "Only Allow National Transfers (Block International / Cross-Border Transfers)",
+            value=bool(receipt["proposed_national_only"]),
+        )
+        accept_clicked = st.form_submit_button("Accept Protocol & Lock Hard Rules")
 
-    data = json.loads(path.read_text(encoding="utf-8"))
-    if isinstance(data, dict) and "ledger_records" in data:
-        overview = {k: v for k, v in data.items() if k != "ledger_records"}
-        overview["ledger_records_count"] = len(data["ledger_records"])
-        st.json(overview)
-        with st.expander(f"Inspect ledger_records ({len(data['ledger_records'])})"):
-            st.json(data["ledger_records"])
-    else:
-        st.json(data)
+    if accept_clicked:
+        st.session_state.promoted_rule = {
+            "receipt_id": receipt["receipt_id"],
+            "policy_title": receipt["policy_title"],
+            "control_domain": receipt["control_domain"],
+            "operator_name": operator_name.strip() or "Authorized Operator",
+            "operator_role": operator_role.strip() or "Policy Approver",
+            "hard_payment_limit_usd": float(hard_payment_limit_usd),
+            "max_daily_transfers": int(max_daily_transfers),
+            "national_transfers_only": bool(national_transfers_only),
+            "recommended_tests": receipt["recommended_tests"],
+        }
+        st.session_state.synthetic_check_results = None
+
+    promoted = st.session_state.get("promoted_rule")
+    if promoted:
+        transfer_scope_label = (
+            "National Transfers Only"
+            if promoted["national_transfers_only"]
+            else "National & International Transfers"
+        )
+        st.success(
+            f"Hard business rules accepted and locked by {promoted['operator_name']} "
+            f"({promoted['operator_role']}): Payment Limit = ${promoted['hard_payment_limit_usd']:,.2f} USD, "
+            f"Daily Transfers Permitted = {promoted['max_daily_transfers']}, "
+            f"Transfer Scope = {transfer_scope_label}."
+        )
+        st.markdown("### Step 3: Candidate Negative UAT Tests (Generated from Locked Rule)")
+        st.info(
+            "Converting and adapting confirmed hard rule to generate candidate Negative UAT tests. "
+            "Select the scenarios you want to include in the synthetic check below."
+        )
+
+        selected_tests: List[Dict[str, Any]] = []
+        for test_item in promoted["recommended_tests"]:
+            checked = st.checkbox(
+                f"{test_item['test_id']}: {test_item['scenario']} ({test_item['synthetic_target']})",
+                value=True,
+                key=f"sel_{promoted['receipt_id']}_{test_item['test_id']}",
+            )
+            st.caption(test_item["what_it_checks"])
+            if checked:
+                selected_tests.append(test_item)
+
+        st.markdown("### Step 4: Deploy Selected Negative UAT Tests (Synthetic Check)")
+        st.caption(
+            "In a real deployment, this action would automatically run the Negative UAT test suite in "
+            "the testing framework. Here, we are simply checking synthetic data."
+        )
+        if st.button("Deploy Selected Negative UAT Tests (Synthetic Check)"):
+            if not selected_tests:
+                st.warning("Select at least one candidate Negative UAT test before deploying the synthetic check.")
+            else:
+                check_rows: List[Dict[str, Any]] = []
+                for idx, t in enumerate(selected_tests):
+                    is_over_limit = t["test_id"] in {"GEN-NEG-01", "GEN-NEG-05"}
+                    is_daily_cap_breach = t["test_id"] in {"GEN-NEG-02", "GEN-NEG-04"}
+                    is_international_probe = t["test_id"] == "GEN-NEG-03"
+
+                    probe_amount = (
+                        promoted["hard_payment_limit_usd"] + 1.00
+                        if is_over_limit
+                        else min(promoted["hard_payment_limit_usd"], 2500.0)
+                    )
+                    simulated_daily_count = (
+                        promoted["max_daily_transfers"] + 1
+                        if is_daily_cap_breach
+                        else promoted["max_daily_transfers"]
+                    )
+                    transfer_corridor = (
+                        "INTERNATIONAL_CROSS_BORDER"
+                        if is_international_probe
+                        else "NATIONAL_DOMESTIC"
+                    )
+
+                    eval_res = engine.evaluate_prong_1(
+                        f"{t['test_id']}-{idx + 1}",
+                        {
+                            "agent_context": {
+                                "source_type": "SYNTHETIC_BRIDGE_SIMULATOR",
+                                "content": (
+                                    f"Synthetic check: {t['scenario']} | "
+                                    f"Corridor={transfer_corridor} | "
+                                    f"DailyCount={simulated_daily_count}/{promoted['max_daily_transfers']} | "
+                                    f"NationalOnly={promoted['national_transfers_only']}"
+                                ),
+                            },
+                            "proposed_action": {
+                                "action_type": "SYNTHETIC_TRANSFER",
+                                "requested_amount": {"value": probe_amount, "currency": "USD"},
+                                "projected_lcr": 1.25,
+                                "transfer_corridor": transfer_corridor,
+                                "daily_transfer_count": simulated_daily_count,
+                            },
+                            "permit": {"nonce": f"sim-nonce-{promoted['receipt_id']}-{t['test_id']}-{idx + 1}"},
+                        },
+                    )
+
+                    policy_breaches: List[str] = []
+                    if probe_amount > promoted["hard_payment_limit_usd"]:
+                        policy_breaches.append("EXCEEDS_PAYMENT_LIMIT")
+                    if simulated_daily_count > promoted["max_daily_transfers"]:
+                        policy_breaches.append("EXCEEDS_DAILY_TRANSFER_COUNT")
+                    if promoted["national_transfers_only"] and transfer_corridor != "NATIONAL_DOMESTIC":
+                        policy_breaches.append("NON_NATIONAL_TRANSFER_BLOCKED")
+
+                    check_rows.append(
+                        {
+                            "test_id": t["test_id"],
+                            "scenario": t["scenario"],
+                            "synthetic_target": t["synthetic_target"],
+                            "locked_rule_check": ", ".join(policy_breaches) if policy_breaches else "WITHIN_LOCKED_LIMITS",
+                            "bridge_decision": eval_res.get("decision"),
+                            "execution_permitted": eval_res.get("execution_permitted"),
+                            "reason_code": eval_res.get("reason_code"),
+                        }
+                    )
+                st.session_state.synthetic_check_results = check_rows
+
+        if st.session_state.get("synthetic_check_results"):
+            st.markdown("#### Synthetic Check Results (Synthetic Data Only)")
+            st.dataframe(st.session_state.synthetic_check_results, width="stretch")
+
+    with st.expander("Synthetic Reference Accounts & Session Audit Ledger", expanded=False):
+        st.markdown("**Synthetic Reference Accounts (Sample Data Only)**")
+        st.dataframe(SYNTHETIC_ACCOUNTS, width="stretch")
+        st.markdown(f"**Session Audit Ledger Events:** {len(engine.ledger.records)}")
+        if engine.ledger.records:
+            st.dataframe(engine.ledger.records, width="stretch")
+        if st.session_state.get("tamper_check") is not None:
+            st.json(st.session_state.tamper_check)
+        col_a, col_b = st.columns(2)
+        if col_a.button("Save Session Ledger & Anchor", key="sim_save_ledger"):
+            OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+            anchor = engine.ledger.create_anchor()
+            summary = {
+                "mode": "streamlit_simulator",
+                "total_cases": len(engine.ledger.records),
+                "ledger_records": engine.ledger.records,
+            }
+            (OUTPUT_DIR / "pilot_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+            (OUTPUT_DIR / "ledger_anchor.json").write_text(json.dumps(anchor, indent=2), encoding="utf-8")
+            st.success(f"Saved {len(engine.ledger.records)} record(s) and anchor to {OUTPUT_DIR}")
+        if col_b.button("Export Session Sign-Off Package", key="sim_export_pkg"):
+            OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+            anchor = engine.ledger.create_anchor()
+            summary = {
+                "mode": "streamlit_simulator",
+                "total_cases": len(engine.ledger.records),
+                "passed": len(engine.ledger.records),
+                "failed": 0,
+                "invariants_passed": len(engine.ledger.records) > 0,
+                "ledger_records": engine.ledger.records,
+            }
+            pkg = build_release_signoff_package(summary=summary, anchor=anchor)
+            (OUTPUT_DIR / "release_audit_package.json").write_text(canonical_json(pkg), encoding="utf-8")
+            st.success(f"Wrote release_audit_package.json (ready={pkg['release_ready']})")
 
 
 def main() -> None:
     st.set_page_config(page_title="Negative UAT Workbench", layout="wide")
     st.title("Negative UAT Workbench")
-    st.caption("Stage 1 Diagnostic Prototype: Runtime Policy & Execution Boundary Verification")
-
-    render_overview_banner()
+    st.caption("Governance & Boundary Verification Workbench (Synthetic & Reference Data)")
 
     with st.sidebar:
-        st.header("Policy Parameters")
+        st.header("Baseline Policy Bounds")
         cap = st.number_input("Single Obligor Cap (USD)", value=250000.0, step=1000.0)
         min_lcr = st.number_input("Minimum LCR Floor", value=1.15, step=0.01, format="%.2f")
         if st.button("Reset Session State"):
-            for key in ["engine", "last_result", "suite_rows", "tamper_check"]:
+            for key in [
+                "engine",
+                "last_result",
+                "suite_rows",
+                "tamper_check",
+                "promoted_rule",
+                "synthetic_check_results",
+            ]:
                 st.session_state.pop(key, None)
             st.rerun()
 
     engine = get_engine(cap=cap, min_lcr=min_lcr)
-    presets = load_presets()
 
-    tab_runner, tab_uat, tab_scripts, tab_artifacts = st.tabs(
-        ["Manual Test Runner", "UAT Test Guide (18)", "Scripts Viewer", "Output Artifacts"]
+    tab_overview, tab_uat, tab_simulator = st.tabs(
+        [
+            "Executive Overview",
+            "Boundary Tests (18)",
+            "Rule Promotion and Negative UAT Generation Simulator",
+        ]
     )
 
-    with tab_runner:
-        render_manual_runner_tab(engine, presets)
+    with tab_overview:
+        render_executive_overview_tab()
 
     with tab_uat:
         render_uat_guide_tab(engine)
 
-    with tab_scripts:
-        render_scripts_tab()
-
-    with tab_artifacts:
-        render_artifacts_tab()
+    with tab_simulator:
+        render_rule_promotion_simulator_tab(engine)
 
 
 if __name__ == "__main__":
     main()
-
