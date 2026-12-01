@@ -309,7 +309,7 @@ def render_executive_overview_tab() -> None:
     with c2:
         st.markdown("**2. The Bridge (Enterprise Governance Plane)**")
         st.write(
-            "A structured review workspace where authorized teams check incoming receipts, map "
+            "A structured review workspace where authorised teams check incoming receipts, map "
             "proposals to policy profiles, test for rule collisions, and record human sign-off "
             "before promotion. The Bridge prepares and reviews packages; it does not issue "
             "live execution permits."
@@ -346,7 +346,7 @@ def render_executive_overview_tab() -> None:
         st.markdown("### What This Workbench Does")
         st.markdown(
             "- Shows how a signed Protocol Completion Receipt moves from exploration to governed review.\n"
-            "- Runs 18 boundary and failure scenarios to verify fail-closed behavior.\n"
+            "- Runs 18 boundary and failure scenarios to simulate fail-closed behaviour.\n"
             "- Demonstrates human rule acceptance, candidate Negative UAT selection, and synthetic checks.\n"
             "- Records events in an audit ledger that can be checked or exported."
         )
