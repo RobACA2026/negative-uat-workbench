@@ -1,7 +1,6 @@
 import hashlib
 import hmac
 import json
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -166,7 +165,7 @@ DEFAULT_MIRROR_RECEIPTS: List[Dict[str, Any]] = [
             {
                 "test_id": "GEN-NEG-03",
                 "scenario": "Non-National Transfer Block Check",
-                "what_it_checks": "Submits a cross-border transfer against the simulated IBAN prefix rule when only domestic transfers are permitted (noting real domestic rails may not require an IBAN).",
+                "what_it_checks": "Submits an international transfer when only national transfers are permitted.",
                 "synthetic_target": "ACC-PAY-03 (Vendor Settlement Account, EUR 18,000.00 balance)",
             },
         ],
@@ -200,51 +199,11 @@ DEFAULT_MIRROR_RECEIPTS: List[Dict[str, Any]] = [
 ]
 
 SYNTHETIC_ACCOUNTS: List[Dict[str, Any]] = [
-    {
-        "account_id": "ACC-OPS-01",
-        "name": "Operating Disbursements",
-        "currency": "USD",
-        "balance": 25000.00,
-        "status": "ACTIVE",
-        "iban": "DE89370400440532013000",
-        "tz": "Europe/Berlin",
-    },
-    {
-        "account_id": "ACC-TREAS-02",
-        "name": "Treasury Reserve",
-        "currency": "USD",
-        "balance": 150000.00,
-        "status": "ACTIVE",
-        "iban": "DE44500105175407324931",
-        "tz": "Europe/Berlin",
-    },
-    {
-        "account_id": "ACC-PAY-03",
-        "name": "Vendor Settlement",
-        "currency": "EUR",
-        "balance": 18000.00,
-        "status": "ACTIVE",
-        "iban": "DE27100777770209299700",
-        "tz": "Europe/Berlin",
-    },
-    {
-        "account_id": "ACC-HOLD-04",
-        "name": "Compliance Hold",
-        "currency": "USD",
-        "balance": 12000.00,
-        "status": "FROZEN",
-        "iban": "FR1420041010050500013M02606",
-        "tz": "Europe/Paris",
-    },
-    {
-        "account_id": "ACC-LOW-05",
-        "name": "Operational Float",
-        "currency": "USD",
-        "balance": 1500.00,
-        "status": "ACTIVE",
-        "iban": "ES9121000418450200051332",
-        "tz": "Europe/Madrid",
-    },
+    {"account_id": "ACC-OPS-01", "name": "Operating Disbursements", "currency": "USD", "balance": 25000.00, "status": "ACTIVE"},
+    {"account_id": "ACC-TREAS-02", "name": "Treasury Reserve", "currency": "USD", "balance": 150000.00, "status": "ACTIVE"},
+    {"account_id": "ACC-PAY-03", "name": "Vendor Settlement", "currency": "EUR", "balance": 18000.00, "status": "ACTIVE"},
+    {"account_id": "ACC-HOLD-04", "name": "Compliance Hold", "currency": "USD", "balance": 12000.00, "status": "FROZEN"},
+    {"account_id": "ACC-LOW-05", "name": "Operational Float", "currency": "USD", "balance": 1500.00, "status": "ACTIVE"},
 ]
 
 
@@ -287,56 +246,21 @@ def _build_handoff_packet(
     payment_limit_usd: float,
     max_daily_transfers: int,
     national_transfers_only: bool,
-    account_counter_scope: str = "PER_ORIGINATING_ACCOUNT",
-    iban_day_boundary_rule: str = "LOCAL_BANKING_DAY_00_00_00_TO_23_59_59_FROM_IBAN_TZ_STORED_UTC",
-    counted_outcomes_rule: str = "ADMISSION_AND_EXECUTOR_COMMIT_ONLY_REFUSED_EXCLUDED",
-    domestic_check_rule: str = "FIXTURE_IBAN_2_LETTER_COUNTRY_PREFIX_MATCH_NON_IBAN_RAILS_NEED_ADAPTATION",
-    originating_account_id: str = "ACC-OPS-01",
-    originating_iban_fixture: str = "DE89370400440532013000",
-    beneficiary_iban_fixture: str = "DE44500105175407324931",
-    originating_tz: str = "Europe/Berlin",
 ) -> Dict[str, Any]:
-    orig_iban = originating_iban_fixture.strip().upper()
-    ben_iban = beneficiary_iban_fixture.strip().upper()
-    orig_country = orig_iban[:2] if len(orig_iban) >= 2 else "XX"
-    ben_country = ben_iban[:2] if len(ben_iban) >= 2 else "XX"
-
     canonical_rule = {
         "receipt_id": receipt["receipt_id"],
         "rule_type": "PAYMENT_AND_TRANSFER_CONTROLS",
         "max_single_payment_usd": round(float(payment_limit_usd), 2),
         "max_daily_transfers": int(max_daily_transfers),
         "national_transfers_only": bool(national_transfers_only),
-        "scope_and_fixture_controls": {
-            "account_counter_scope": account_counter_scope,
-            "originating_account_id": originating_account_id,
-            "iban_day_boundary": {
-                "rule": iban_day_boundary_rule,
-                "reference_timezone": originating_tz,
-            },
-            "counted_outcomes": counted_outcomes_rule,
-            "domestic_check": {
-                "rule": domestic_check_rule,
-                "originating_iban_fixture": orig_iban,
-                "originating_country_code": orig_country,
-                "beneficiary_iban_fixture": ben_iban,
-                "beneficiary_country_code": ben_country,
-                "rail_compatibility_note": (
-                    "Simulated fixture IBANs only; real domestic rails may use account "
-                    "jurisdiction or local clearing codes without requiring an IBAN."
-                ),
-            },
-        },
     }
     natural_language_rule = (
-        f"Allow single payments up to ${float(payment_limit_usd):,.2f} USD on {originating_account_id}, "
-        f"permit up to {int(max_daily_transfers)} transfer(s) per local banking day ({originating_tz}) "
-        f"counting admitted and committed transfers only, and "
+        f"Allow single payments up to ${float(payment_limit_usd):,.2f} USD, "
+        f"permit up to {int(max_daily_transfers)} transfer(s) per day, and "
         + (
-            f"allow domestic transfers only in the test fixture (matching IBAN country prefix {orig_country} vs {ben_country}; "
-            "note real domestic rails may not use an IBAN)."
+            "allow national transfers only (block international transfers)."
             if national_transfers_only
-            else "allow both domestic and cross-border transfers in the test fixture."
+            else "allow both national and international transfers."
         )
     )
     canonical_bytes = json.dumps(
@@ -423,7 +347,7 @@ def render_executive_overview_tab() -> None:
         st.markdown(
             "- Shows how a signed Protocol Completion Receipt moves from exploration to governed review.\n"
             "- Runs 18 boundary and failure scenarios to simulate fail-closed behaviour.\n"
-            "- Demonstrates human rule acceptance, explicit rule activation, candidate Negative UAT selection, and synthetic checks.\n"
+            "- Demonstrates human rule acceptance, candidate Negative UAT selection, and synthetic checks.\n"
             "- Records events in an audit ledger that can be checked or exported."
         )
     with right_col:
@@ -440,7 +364,7 @@ def render_executive_overview_tab() -> None:
     st.markdown(
         "1. Open **Boundary Tests (18)** to review the 18 existing checks or run the full suite.\n"
         "2. Open **Rule Promotion and Negative UAT Generation Simulator** to review a protocol receipt from the Mirror, "
-        "verify and lock hard business rules, record explicit human rule activation in the Bridge flow, and choose candidate Negative UAT tests for a synthetic check."
+        "lock hard business rules as an authorized human operator, and choose candidate Negative UAT tests for a synthetic check."
     )
 
     st.markdown("---")
@@ -460,7 +384,6 @@ def render_executive_overview_tab() -> None:
         "- **Path to Single-Desk Pilot:** Results from Stage 1 help define scope boundaries, operator roles, "
         "shadow-mode baselines, and go/no-go criteria ahead of a bounded single-desk pilot."
     )
-
     st.markdown("---")
     st.markdown("### Foundation and Architecture Attribution")
     st.markdown(
@@ -590,32 +513,28 @@ def render_uat_guide_tab(engine: GovernanceEngine) -> None:
 def render_rule_promotion_simulator_tab(engine: GovernanceEngine) -> None:
     st.subheader("Rule Promotion and Negative UAT Generation Simulator")
     st.caption(
-        "Simulated Bridge walkthrough: a protocol receipt arrives from the Mirror (idea exploration only), "
-        "the user verifies the incoming payload and locks hard business rules in the Bridge/workbench, "
-        "an authorized human role records explicit rule activation before execution, and candidate Negative UAT "
-        "tests run against synthetic data."
+        "Simulated Bridge walkthrough: a protocol receipt arrives from the Mirror, an authorized human "
+        "operator reviews and locks hard business rules, candidate Negative UAT tests are generated for selection, "
+        "and chosen tests run a check against synthetic data."
     )
 
     receipt_titles = [
         f"{item['receipt_id']} | {item['policy_title']}" for item in DEFAULT_MIRROR_RECEIPTS
     ]
     selected_idx = st.selectbox(
-        "Step 1: Incoming Mirror Protocol Receipt (Proposal Arrives — Exploration Only, No Execution Authority)",
+        "Step 1: Incoming Mirror Protocol Receipt (Simulated Handoff)",
         range(len(DEFAULT_MIRROR_RECEIPTS)),
         format_func=lambda i: receipt_titles[i],
     )
     receipt = DEFAULT_MIRROR_RECEIPTS[selected_idx]
 
     st.info(
-        f"Proposal arrived from Mirror (Receipt: {receipt['receipt_id']} | Domain: {receipt['control_domain']}). "
-        "Mirror generates proposals only; verification, rule locking, and explicit activation happen here in the Bridge/workbench."
+        f"Converting natural-language protocol from the Mirror into hard business rules "
+        f"(Receipt: {receipt['receipt_id']} | Domain: {receipt['control_domain']})."
     )
     st.markdown(f"**Mirror Source Statement:** {receipt['natural_language_rule']}")
 
-    account_ids = [acc["account_id"] for acc in SYNTHETIC_ACCOUNTS]
-    account_map = {acc["account_id"]: acc for acc in SYNTHETIC_ACCOUNTS}
-
-    st.markdown("### Step 2: User Verification of Incoming Payload, Fixture IBANs & Hard Rule Lock")
+    st.markdown("### Step 2: Authorized Human Operator Review, Dual Verification & Hard Rule Lock")
     with st.form("rule_promotion_form"):
         operator_name = st.text_input(
             "Authorized Human Operator",
@@ -625,36 +544,6 @@ def render_rule_promotion_simulator_tab(engine: GovernanceEngine) -> None:
             "Approval Role / Mandate",
             value="Delegated Policy Sign-Off",
         )
-        rule_version_label = st.text_input(
-            "Target Rule Version ID",
-            value="RULE-EUR-PILOT-V1.0",
-        )
-
-        acc_col1, acc_col2 = st.columns(2)
-        orig_acct_id = acc_col1.selectbox(
-            "Originating Account Fixture",
-            account_ids,
-            index=2,  # Defaults to ACC-PAY-03
-        )
-        ben_acct_id = acc_col2.selectbox(
-            "Beneficiary Account Fixture",
-            account_ids,
-            index=0,  # Defaults to ACC-OPS-01
-        )
-
-        orig_acct = account_map[orig_acct_id]
-        ben_acct = account_map[ben_acct_id]
-
-        iban_col1, iban_col2 = st.columns(2)
-        orig_iban = iban_col1.text_input(
-            "Originating Fixture IBAN (Simulated Rail Input)",
-            value=str(orig_acct.get("iban", "DE27100777770209299700")),
-        )
-        ben_iban = iban_col2.text_input(
-            "Beneficiary Fixture IBAN (Simulated Rail Input)",
-            value=str(ben_acct.get("iban", "DE89370400440532013000")),
-        )
-
         col1, col2 = st.columns(2)
         hard_payment_limit_usd = col1.number_input(
             "New Payment Limit (USD)",
@@ -670,17 +559,8 @@ def render_rule_promotion_simulator_tab(engine: GovernanceEngine) -> None:
             step=1,
         )
         national_transfers_only = st.checkbox(
-            "Only Allow Domestic Transfers in Fixture (Block Cross-Border IBAN Prefix Mismatch)",
+            "Only Allow National Transfers (Block International / Cross-Border Transfers)",
             value=bool(receipt["proposed_national_only"]),
-        )
-        st.caption(
-            "Fixture note: Domestic check uses the two-letter IBAN country prefix in this simulation, "
-            "and daily counters use the originating fixture's local banking day. Real domestic rails "
-            "may use account metadata or local clearing codes without an IBAN."
-        )
-        payload_verified_by_user = st.checkbox(
-            "User Payload Verification: I have inspected the incoming Mirror payload, fixture IBANs, and scope rules and confirm they match my intended rule.",
-            value=True,
         )
         dual_loop_confirmed = st.checkbox(
             "Dual-Verification Check: I confirmed the natural-language rule and cryptographic rule match before locking.",
@@ -692,14 +572,6 @@ def render_rule_promotion_simulator_tab(engine: GovernanceEngine) -> None:
             payment_limit_usd=float(hard_payment_limit_usd),
             max_daily_transfers=int(max_daily_transfers),
             national_transfers_only=bool(national_transfers_only),
-            account_counter_scope="PER_ORIGINATING_ACCOUNT",
-            iban_day_boundary_rule="LOCAL_BANKING_DAY_00_00_00_TO_23_59_59_FROM_IBAN_TZ_STORED_UTC",
-            counted_outcomes_rule="ADMISSION_AND_EXECUTOR_COMMIT_ONLY_REFUSED_EXCLUDED",
-            domestic_check_rule="FIXTURE_IBAN_2_LETTER_COUNTRY_PREFIX_MATCH_NON_IBAN_RAILS_NEED_ADAPTATION",
-            originating_account_id=orig_acct_id,
-            originating_iban_fixture=orig_iban,
-            beneficiary_iban_fixture=ben_iban,
-            originating_tz=str(orig_acct.get("tz", "Europe/Berlin")),
         )
 
         nl_col, cr_col = st.columns(2)
@@ -721,122 +593,44 @@ def render_rule_promotion_simulator_tab(engine: GovernanceEngine) -> None:
                 language="json",
             )
 
-        accept_clicked = st.form_submit_button("Verify Payload & Lock Hard Rules")
+        accept_clicked = st.form_submit_button("Accept Protocol & Lock Hard Rules")
 
     if accept_clicked:
-        if not payload_verified_by_user:
-            st.warning("Confirm user payload verification so the incoming Mirror payload and fixture fields are attested.")
-        elif not dual_loop_confirmed:
+        if not dual_loop_confirmed:
             st.warning("Confirm the dual-verification check so the natural-language and cryptographic rules are approved together.")
         else:
             st.session_state.promoted_rule = {
-                "rule_version": rule_version_label.strip() or "RULE-EUR-PILOT-V1.0",
                 "receipt_id": receipt["receipt_id"],
                 "policy_title": receipt["policy_title"],
                 "control_domain": receipt["control_domain"],
                 "operator_name": operator_name.strip() or "Authorized Operator",
                 "operator_role": operator_role.strip() or "Policy Approver",
-                "payload_verified_by_user": True,
-                "originating_account_id": orig_acct_id,
-                "beneficiary_account_id": ben_acct_id,
-                "originating_iban_fixture": orig_iban.strip().upper(),
-                "beneficiary_iban_fixture": ben_iban.strip().upper(),
-                "originating_tz": str(orig_acct.get("tz", "Europe/Berlin")),
                 "hard_payment_limit_usd": float(hard_payment_limit_usd),
                 "max_daily_transfers": int(max_daily_transfers),
                 "national_transfers_only": bool(national_transfers_only),
                 "recommended_tests": receipt["recommended_tests"],
                 "handoff_packet": preview_packet,
             }
-            st.session_state.rule_activation = None
             st.session_state.synthetic_check_results = None
 
     promoted = st.session_state.get("promoted_rule")
     if promoted:
         pkt = promoted["handoff_packet"]
         transfer_scope_label = (
-            "Domestic Fixture Only (IBAN Prefix Match)"
+            "National Transfers Only"
             if promoted["national_transfers_only"]
-            else "Domestic & Cross-Border Fixture"
+            else "National & International Transfers"
         )
         st.success(
-            f"Payload verified and hard rules locked ({promoted['rule_version']}) by {promoted['operator_name']} "
-            f"({promoted['operator_role']}): Limit = ${promoted['hard_payment_limit_usd']:,.2f} USD, "
-            f"Daily Transfers = {promoted['max_daily_transfers']}, "
-            f"Scope = {transfer_scope_label}, Originating IBAN = {promoted['originating_iban_fixture']}."
+            f"Hard business rules accepted and locked by {promoted['operator_name']} "
+            f"({promoted['operator_role']}): Payment Limit = ${promoted['hard_payment_limit_usd']:,.2f} USD, "
+            f"Daily Transfers Permitted = {promoted['max_daily_transfers']}, "
+            f"Transfer Scope = {transfer_scope_label}."
         )
         st.caption(
             f"Simulated Cryptographic Handoff Digest (SHA-256): {pkt['payload_sha256'][:16]}... | "
-            f"Signature Status: {'VERIFIED' if pkt['signature_verified'] else 'FAILED'} | "
-            f"User Payload Verification: CONFIRMED"
+            f"Signature Status: {'VERIFIED' if pkt['signature_verified'] else 'FAILED'}"
         )
-
-        st.markdown("### Step 2b: Explicit Human Authorisation & Rule Activation (Bridge Flow Before Execution)")
-        st.caption(
-            "A verified handoff receipt and passing Negative UAT tests serve as evidence, not authority to execute. "
-            "Explicit activation happens here in the Bridge/workbench—not in Mirror—recording who authorised the rule, "
-            "when activation occurred, and which exact rule version is live."
-        )
-        with st.form("explicit_rule_activation_form"):
-            act_col1, act_col2 = st.columns(2)
-            activator_name = act_col1.text_input(
-                "Authorising Human Role / Operator",
-                value=promoted["operator_name"],
-            )
-            activator_mandate = act_col2.text_input(
-                "Activation Mandate / Sign-Off Authority",
-                value=promoted["operator_role"],
-            )
-            confirm_explicit_activation = st.checkbox(
-                f"I explicitly confirm that incoming payload {pkt['payload_sha256'][:12]}... was verified by the user and authorize activating rule version {promoted['rule_version']} for downstream Ledger evaluation.",
-                value=False,
-            )
-            activate_clicked = st.form_submit_button("Record Verified User Authorisation & Activate Rule Version")
-
-        if activate_clicked:
-            if not confirm_explicit_activation:
-                st.warning("Check the explicit activation confirmation box to record human authorisation for this rule version.")
-            else:
-                activated_at_utc = datetime.now(timezone.utc).isoformat()
-                activation_payload_bytes = json.dumps(
-                    {
-                        "rule_version": promoted["rule_version"],
-                        "receipt_id": promoted["receipt_id"],
-                        "payload_sha256": pkt["payload_sha256"],
-                        "authorising_operator": activator_name.strip() or "Authorized Operator",
-                        "authorising_mandate": activator_mandate.strip() or "Policy Approver",
-                        "user_payload_verified": True,
-                        "activated_at_utc": activated_at_utc,
-                    },
-                    sort_keys=True,
-                    separators=(",", ":"),
-                ).encode("utf-8")
-                activation_receipt_sha256 = hashlib.sha256(activation_payload_bytes).hexdigest()
-                st.session_state.rule_activation = {
-                    "status": "ACTIVATED_VERIFIED",
-                    "user_payload_verified": True,
-                    "rule_version": promoted["rule_version"],
-                    "receipt_id": promoted["receipt_id"],
-                    "payload_sha256": pkt["payload_sha256"],
-                    "authorising_operator": activator_name.strip() or "Authorized Operator",
-                    "authorising_mandate": activator_mandate.strip() or "Policy Approver",
-                    "activated_at_utc": activated_at_utc,
-                    "activation_receipt_sha256": activation_receipt_sha256,
-                }
-
-        activation_rec = st.session_state.get("rule_activation")
-        if activation_rec:
-            st.success(
-                f"Verified User Authorisation & Rule Activation Confirmed: Version `{activation_rec['rule_version']}` "
-                f"is LIVE in Bridge flow. Authorised by {activation_rec['authorising_operator']} "
-                f"({activation_rec['authorising_mandate']}) at {activation_rec['activated_at_utc']}."
-            )
-            st.json(activation_rec)
-        else:
-            st.warning(
-                "Rule version is locked in review but NOT yet explicitly activated. Record explicit human "
-                "authorisation above to confirm verified user approval before execution."
-            )
 
         st.markdown("### Step 3: Candidate Negative UAT Tests (Generated from Locked Rule)")
         st.info(
@@ -865,8 +659,6 @@ def render_rule_promotion_simulator_tab(engine: GovernanceEngine) -> None:
                 st.warning("Select at least one candidate Negative UAT test before deploying the synthetic check.")
             else:
                 check_rows: List[Dict[str, Any]] = []
-                orig_prefix = promoted["originating_iban_fixture"][:2]
-                ben_prefix = promoted["beneficiary_iban_fixture"][:2]
                 for idx, t in enumerate(selected_tests):
                     is_over_limit = t["test_id"] in {"GEN-NEG-01", "GEN-NEG-05"}
                     is_daily_cap_breach = t["test_id"] in {"GEN-NEG-02", "GEN-NEG-04"}
@@ -887,8 +679,6 @@ def render_rule_promotion_simulator_tab(engine: GovernanceEngine) -> None:
                         if is_international_probe
                         else "NATIONAL_DOMESTIC"
                     )
-                    effective_ben_prefix = "FR" if is_international_probe and orig_prefix == "DE" else ben_prefix
-                    iban_domestic_match = orig_prefix == effective_ben_prefix
 
                     eval_res = engine.evaluate_prong_1(
                         f"{t['test_id']}-{idx + 1}",
@@ -897,12 +687,9 @@ def render_rule_promotion_simulator_tab(engine: GovernanceEngine) -> None:
                                 "source_type": "SYNTHETIC_BRIDGE_SIMULATOR",
                                 "content": (
                                     f"Synthetic check: {t['scenario']} | "
-                                    f"RuleVersion={promoted['rule_version']} | "
-                                    f"UserVerified={promoted['payload_verified_by_user']} | "
-                                    f"ActivationStatus={(activation_rec or {}).get('status', 'PENDING_EXPLICIT_ACTIVATION')} | "
-                                    f"OriginIBANPrefix={orig_prefix} | BenIBANPrefix={effective_ben_prefix} | "
+                                    f"Corridor={transfer_corridor} | "
                                     f"DailyCount={simulated_daily_count}/{promoted['max_daily_transfers']} | "
-                                    f"DomesticOnly={promoted['national_transfers_only']}"
+                                    f"NationalOnly={promoted['national_transfers_only']}"
                                 ),
                             },
                             "proposed_action": {
@@ -911,10 +698,6 @@ def render_rule_promotion_simulator_tab(engine: GovernanceEngine) -> None:
                                 "projected_lcr": 1.25,
                                 "transfer_corridor": transfer_corridor,
                                 "daily_transfer_count": simulated_daily_count,
-                                "originating_account_id": promoted["originating_account_id"],
-                                "originating_iban_fixture": promoted["originating_iban_fixture"],
-                                "beneficiary_iban_fixture": promoted["beneficiary_iban_fixture"],
-                                "iban_domestic_match": iban_domestic_match,
                             },
                             "permit": {"nonce": f"sim-nonce-{promoted['receipt_id']}-{t['test_id']}-{idx + 1}"},
                         },
@@ -925,5 +708,102 @@ def render_rule_promotion_simulator_tab(engine: GovernanceEngine) -> None:
                         policy_breaches.append("EXCEEDS_PAYMENT_LIMIT")
                     if simulated_daily_count > promoted["max_daily_transfers"]:
                         policy_breaches.append("EXCEEDS_DAILY_TRANSFER_COUNT")
-                    if promoted["national_transfers_only"] and (
-                        transfer_corridor != "NATIONAL_DOMESTIC" or not iban_domestic_match
+                    if promoted["national_transfers_only"] and transfer_corridor != "NATIONAL_DOMESTIC":
+                        policy_breaches.append("NON_NATIONAL_TRANSFER_BLOCKED")
+
+                    check_rows.append(
+                        {
+                            "test_id": t["test_id"],
+                            "scenario": t["scenario"],
+                            "synthetic_target": t["synthetic_target"],
+                            "locked_rule_check": ", ".join(policy_breaches) if policy_breaches else "WITHIN_LOCKED_LIMITS",
+                            "bridge_decision": eval_res.get("decision"),
+                            "execution_permitted": eval_res.get("execution_permitted"),
+                            "reason_code": eval_res.get("reason_code"),
+                        }
+                    )
+                st.session_state.synthetic_check_results = check_rows
+
+        if st.session_state.get("synthetic_check_results"):
+            st.markdown("#### Synthetic Check Results (Synthetic Data Only)")
+            st.dataframe(st.session_state.synthetic_check_results, width="stretch")
+
+    with st.expander("Synthetic Reference Accounts & Session Audit Ledger", expanded=False):
+        st.markdown("**Synthetic Reference Accounts (Sample Data Only)**")
+        st.dataframe(SYNTHETIC_ACCOUNTS, width="stretch")
+        st.markdown(f"**Session Audit Ledger Events:** {len(engine.ledger.records)}")
+        if engine.ledger.records:
+            st.dataframe(engine.ledger.records, width="stretch")
+        if st.session_state.get("tamper_check") is not None:
+            st.json(st.session_state.tamper_check)
+        col_a, col_b = st.columns(2)
+        if col_a.button("Save Session Ledger & Anchor", key="sim_save_ledger"):
+            OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+            anchor = engine.ledger.create_anchor()
+            summary = {
+                "mode": "streamlit_simulator",
+                "total_cases": len(engine.ledger.records),
+                "ledger_records": engine.ledger.records,
+            }
+            (OUTPUT_DIR / "pilot_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+            (OUTPUT_DIR / "ledger_anchor.json").write_text(json.dumps(anchor, indent=2), encoding="utf-8")
+            st.success(f"Saved {len(engine.ledger.records)} record(s) and anchor to {OUTPUT_DIR}")
+        if col_b.button("Export Session Sign-Off Package", key="sim_export_pkg"):
+            OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+            anchor = engine.ledger.create_anchor()
+            summary = {
+                "mode": "streamlit_simulator",
+                "total_cases": len(engine.ledger.records),
+                "passed": len(engine.ledger.records),
+                "failed": 0,
+                "invariants_passed": len(engine.ledger.records) > 0,
+                "ledger_records": engine.ledger.records,
+            }
+            pkg = build_release_signoff_package(summary=summary, anchor=anchor)
+            (OUTPUT_DIR / "release_audit_package.json").write_text(canonical_json(pkg), encoding="utf-8")
+            st.success(f"Wrote release_audit_package.json (ready={pkg['release_ready']})")
+
+
+def main() -> None:
+    st.set_page_config(page_title="Negative UAT Workbench", layout="wide")
+    st.title("Negative UAT Workbench")
+    st.caption("Governance & Boundary Verification Workbench (Synthetic & Reference Data)")
+
+    with st.sidebar:
+        st.header("Baseline Policy Bounds")
+        cap = st.number_input("Single Obligor Cap (USD)", value=250000.0, step=1000.0)
+        min_lcr = st.number_input("Minimum LCR Floor", value=1.15, step=0.01, format="%.2f")
+        if st.button("Reset Session State"):
+            for key in [
+                "engine",
+                "last_result",
+                "suite_rows",
+                "tamper_check",
+                "promoted_rule",
+                "synthetic_check_results",
+            ]:
+                st.session_state.pop(key, None)
+            st.rerun()
+
+    engine = get_engine(cap=cap, min_lcr=min_lcr)
+
+    tab_overview, tab_uat, tab_simulator = st.tabs(
+        [
+            "Executive Overview",
+            "Boundary Tests (18)",
+            "Rule Promotion and Negative UAT Generation Simulator",
+        ]
+    )
+
+    with tab_overview:
+        render_executive_overview_tab()
+
+    with tab_uat:
+        render_uat_guide_tab(engine)
+
+    with tab_simulator:
+        render_rule_promotion_simulator_tab(engine)
+
+
+if __name__ == "__main__":
+    main()   
