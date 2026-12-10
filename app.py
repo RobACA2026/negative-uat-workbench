@@ -559,7 +559,7 @@ with tab3:
             },
         }
 
-        selected_preset_name = st.selectbox/
+        selected_preset_name = st.selectbox(
             "Select Incoming Mirror Artifact or Start Fresh",
             options=list(mirror_presets.keys()),
             key="mirror_import_select",
@@ -669,7 +669,7 @@ with tab3:
             cert1_author_id.strip() != ""
             and cert2_author_id.strip() != ""
             and approver_id.strip() != ""
-            and cert1_author_id.strip() != cert2_author_id.strip() Rousseau
+            and cert1_author_id.strip() != cert2_author_id.strip()
             and cert1_author_id.strip() != approver_id.strip()
         )
         if dual_verification_required and not maker_checker_valid:
@@ -822,7 +822,7 @@ with tab3:
                 u9, u10, u11 = st.columns([2, 1, 1])
                 custom_scenario = u9.text_input(
                     "Scenario Description",
-                    value="Custom operator Negative UAT boundary case"
+                    value="Custom operator Negative UAT boundary case",
                 )
                 custom_expected = u10.selectbox(
                     "Expected Outcome",
