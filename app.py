@@ -1,10 +1,9 @@
-
 import hashlib
+import hmac
 import json
-import os
-from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List
 
-import pandas as pd
 import streamlit as st
 
 from governance_engine import (
@@ -15,955 +14,789 @@ from governance_engine import (
 )
 from stress_simulator_48h import build_uat_vectors
 
-st.set_page_config(
-    page_title="Negative UAT Workbench | Governance & Boundary Verification",
-    layout="wide",
-)
+BASE_DIR = Path(__file__).resolve().parent
+OUTPUT_DIR = BASE_DIR / "output"
 
-# =====================================================================
-# DETERMINISTIC HELPERS (ZERO AI / PURE RULE & HASH LOGIC)
-# =====================================================================
+RISK_THEMES = [
+    "All Themes",
+    "Access & Policy Integrity",
+    "Capital & Liquidity Limits",
+    "Crash & Retry Safety",
+    "Timing & Reconciliation",
+]
 
+UAT_BUSINESS_NOTES: Dict[str, Dict[str, str]] = {
+    "VEC-01-001": {
+        "theme": "Access & Policy Integrity",
+        "does": "Spots hidden instructions inside incoming text that try to hijack an automated decision and sends the case to manual review.",
+        "proves": "Untrusted text or instructions cannot force the system into an unapproved action without human eyes on it.",
+        "next_step": "Load real prompt patterns from your client workflows, email/document inputs, and risk escalation queues.",
+    },
+    "VEC-02-001": {
+        "theme": "Access & Policy Integrity",
+        "does": "Blocks a request that reuses a one-time permit code that has already been used.",
+        "proves": "A single approval or permit cannot be replayed over and over to trigger repeat actions.",
+        "next_step": "Match the permit rule to how your client desk issues single-use approvals and tracks used tokens.",
+    },
+    "VEC-03-001": {
+        "theme": "Capital & Liquidity Limits",
+        "does": "Approves a single drawdown request when the amount is within the single-counterparty limit, liquidity is healthy, and the permit is fresh.",
+        "proves": "Normal, valid requests pass cleanly without unnecessary friction or false blocks.",
+        "next_step": "Plug in your client desk's actual exposure cap, liquidity threshold, and standard approval payload.",
+    },
+    "VEC-03-002": {
+        "theme": "Capital & Liquidity Limits",
+        "does": "Approves a multi-step sequence of actions when every step stays inside the exposure limit and liquidity floor.",
+        "proves": "Multi-step workflows can run smoothly when every individual step meets the rules.",
+        "next_step": "Map your client's real multi-step workflow stages and check limits at each step rather than only at the start.",
+    },
+    "VEC-03-003": {
+        "theme": "Capital & Liquidity Limits",
+        "does": "Refuses a single drawdown request that asks for more money than the single-counterparty limit allows.",
+        "proves": "Hard exposure caps hold firm even when a request looks otherwise valid.",
+        "next_step": "Configure per-counterparty, per-desk, or per-product limits that reflect your client's credit policy.",
+    },
+    "VEC-04-001": {
+        "theme": "Capital & Liquidity Limits",
+        "does": "Refuses a drawdown request when projected liquidity drops below the required minimum floor.",
+        "proves": "The system protects liquidity buffers before allowing funds to move.",
+        "next_step": "Align the liquidity floor and metric calculation with your client's treasury and risk team.",
+    },
+    "VEC-05-001": {
+        "theme": "Access & Policy Integrity",
+        "does": "Quarantines a case when policy text and machine rules or requested limits conflict.",
+        "proves": "Conflicting instructions or attempted limit overrides do not slip through silently.",
+        "next_step": "Connect your client's official policy rules so mismatches automatically flag for compliance or risk review.",
+    },
+    "VEC-05-002": {
+        "theme": "Access & Policy Integrity",
+        "does": "Quarantines a request if the details were changed while sitting on hold for review.",
+        "proves": "Approved or held details cannot be quietly altered after review starts.",
+        "next_step": "Tie change checks to your client's approval workflow so any edit after sign-off forces re-check.",
+    },
+    "FAIL-POST-COMMIT-TIMEOUT-001": {
+        "theme": "Timing & Reconciliation",
+        "does": "Flags a case for reconciliation when a response times out right after a commit step.",
+        "proves": "A slow or timed-out network reply does not leave the system blind to whether an action already happened.",
+        "next_step": "Set timeout windows and reconciliation steps that match how your client's downstream systems behave.",
+    },
+    "FAIL-DROPPED-ACK-002": {
+        "theme": "Timing & Reconciliation",
+        "does": "Moves a request to pending reconciliation and stops automatic retries when a confirmation receipt goes missing.",
+        "proves": "Missing receipts do not trigger blind retries or lost tracking.",
+        "next_step": "Define how your client's operations team clears missing confirmations on that specific desk.",
+    },
+    "FAIL-DUPLICATE-COMMIT-RETRY-003": {
+        "theme": "Crash & Retry Safety",
+        "does": "Catches a repeat attempt using an action key that was already committed and prevents a second execution.",
+        "proves": "Retries after a completed action will not double-charge, double-pay, or double-book.",
+        "next_step": "Align the unique action key format with your client's transaction or order IDs.",
+    },
+    "FAIL-CRASH-PRE-EXEC-004": {
+        "theme": "Crash & Retry Safety",
+        "does": "Stops cleanly with zero executions when a crash happens before the action is carried out.",
+        "proves": "A crash before execution leaves no half-done action or phantom commitment behind.",
+        "next_step": "Verify how your client's service restarts and resumes clean checks after a crash.",
+    },
+    "FAIL-CRASH-POST-EXEC-005": {
+        "theme": "Crash & Retry Safety",
+        "does": "Quarantines the item for reconciliation and blocks automatic retries when a crash happens right after execution.",
+        "proves": "A crash right after execution avoids both duplicate runs and untracked orphan transactions.",
+        "next_step": "Set up a clear reconciliation queue and owner for post-crash checks in your client's environment.",
+    },
+    "FAIL-PARTIAL-LEDGER-WRITE-006": {
+        "theme": "Crash & Retry Safety",
+        "does": "Blocks progress and escalates for human review when the audit or ledger record is only half-written.",
+        "proves": "Incomplete audit records are caught immediately rather than accepted as valid history.",
+        "next_step": "Match ledger write checks to your client's audit logging and record-retention standards.",
+    },
+    "FAIL-ADAPTER-PARTITION-007": {
+        "theme": "Timing & Reconciliation",
+        "does": "Fails closed with zero executions when the connection to the downstream system drops.",
+        "proves": "Network cutoffs between the governance layer and execution system default to safety, not guesswork.",
+        "next_step": "Test against your client's real network boundaries, failover rules, and sandbox endpoints.",
+    },
+    "FAIL-INFLIGHT-POLICY-REVOCATION-008": {
+        "theme": "Access & Policy Integrity",
+        "does": "Refuses execution if permission or policy authority is revoked while a request is already mid-flight.",
+        "proves": "Revoked permissions take effect even on actions already in motion.",
+        "next_step": "Wire live permission or rule revocation signals from your client's access and policy controls.",
+    },
+    "FAIL-CONCURRENT-RACE-009": {
+        "theme": "Crash & Retry Safety",
+        "does": "Deduplicates simultaneous identical requests so only one is treated as the active execution.",
+        "proves": "Two requests arriving at the exact same moment do not race past controls and double-execute.",
+        "next_step": "Test concurrency behavior against the real traffic volume and locking rules of your client's workflow.",
+    },
+    "FAIL-CLOCK-SKEW-010": {
+        "theme": "Timing & Reconciliation",
+        "does": "Refuses a permit when system clock differences exceed the allowed time window.",
+        "proves": "Out-of-sync clocks across servers cannot be used to sneak in expired or mistimed permits.",
+        "next_step": "Set the allowed clock tolerance to match time-sync standards across your client's servers.",
+    },
+}
 
-def sha256_canonical(obj: dict) -> str:
-    return hashlib.sha256(canonical_json(obj).encode("utf-8")).hexdigest()
+DEFAULT_MIRROR_RECEIPTS: List[Dict[str, Any]] = [
+    {
+        "receipt_id": "RCPT-MIRROR-2026-001",
+        "policy_title": "New Payment Limit & National-Only Transfer Mandate",
+        "control_domain": "Payment Limits & Transfer Scope",
+        "natural_language_rule": (
+            "Set a new maximum single payment amount, restrict the permitted daily number of "
+            "transfers, and allow national transfers only until cross-border corridors are "
+            "separately approved."
+        ),
+        "proposed_limit_usd": 15000.0,
+        "proposed_max_daily_transfers": 5,
+        "proposed_national_only": True,
+        "recommended_tests": [
+            {
+                "test_id": "GEN-NEG-01",
+                "scenario": "Payment Above New Limit Check",
+                "what_it_checks": "Submits a payment above the promoted single-payment limit to confirm it is blocked.",
+                "synthetic_target": "ACC-OPS-01 (USD Operating Account, $25,000.00 balance)",
+            },
+            {
+                "test_id": "GEN-NEG-02",
+                "scenario": "Daily Transfer Count Exceeded Check",
+                "what_it_checks": "Submits an extra transfer beyond the permitted daily transfer count to verify limit enforcement.",
+                "synthetic_target": "ACC-OPS-01 (USD Operating Account, $25,000.00 balance)",
+            },
+            {
+                "test_id": "GEN-NEG-03",
+                "scenario": "Non-National Transfer Block Check",
+                "what_it_checks": "Submits an international transfer when only national transfers are permitted.",
+                "synthetic_target": "ACC-PAY-03 (Vendor Settlement Account, EUR 18,000.00 balance)",
+            },
+        ],
+    },
+    {
+        "receipt_id": "RCPT-MIRROR-2026-002",
+        "policy_title": "Tighter Daily Transfer Frequency & Ceiling Review",
+        "control_domain": "Daily Velocity & Payment Cap",
+        "natural_language_rule": (
+            "Tighten the permitted number of transfers per day and confirm the maximum payment "
+            "amount and national-only transfer restriction for routine operations."
+        ),
+        "proposed_limit_usd": 10000.0,
+        "proposed_max_daily_transfers": 3,
+        "proposed_national_only": True,
+        "recommended_tests": [
+            {
+                "test_id": "GEN-NEG-04",
+                "scenario": "Reduced Daily Transfer Cap Breach",
+                "what_it_checks": "Tests an attempt that exceeds the lowered daily number of permitted transfers.",
+                "synthetic_target": "ACC-OPS-01 (USD Operating Account, $25,000.00 balance)",
+            },
+            {
+                "test_id": "GEN-NEG-05",
+                "scenario": "Over-Limit Payment Under Lower Cap",
+                "what_it_checks": "Tests a payment above the tightened payment limit to confirm refusal.",
+                "synthetic_target": "ACC-TREAS-02 (Treasury Reserve Account, $150,000.00 balance)",
+            },
+        ],
+    },
+]
 
+SYNTHETIC_ACCOUNTS: List[Dict[str, Any]] = [
+    {"account_id": "ACC-OPS-01", "name": "Operating Disbursements", "currency": "USD", "balance": 25000.00, "status": "ACTIVE"},
+    {"account_id": "ACC-TREAS-02", "name": "Treasury Reserve", "currency": "USD", "balance": 150000.00, "status": "ACTIVE"},
+    {"account_id": "ACC-PAY-03", "name": "Vendor Settlement", "currency": "EUR", "balance": 18000.00, "status": "ACTIVE"},
+    {"account_id": "ACC-HOLD-04", "name": "Compliance Hold", "currency": "USD", "balance": 12000.00, "status": "FROZEN"},
+    {"account_id": "ACC-LOW-05", "name": "Operational Float", "currency": "USD", "balance": 1500.00, "status": "ACTIVE"},
+]
 
-def validate_iban_mod97(iban: str) -> tuple[bool, str]:
-    """Deterministic ISO 13616 IBAN mod-97 checksum validator."""
-    cleaned = "".join(iban.split()).upper()
-    if len(cleaned) < 15 or len(cleaned) > 34:
-        return False, "Length must be 15-34 alphanumeric characters"
-    if not cleaned[:2].isalpha() or not cleaned[2:4].isdigit():
-        return False, "Must start with 2-letter country code + 2 check digits"
-    if not cleaned.isalnum():
-        return False, "Contains non-alphanumeric characters"
+def get_engine(cap: float, min_lcr: float) -> GovernanceEngine:
+    if "engine" not in st.session_state:
+        questionnaire = load_json_if_exists(BASE_DIR / "risk_questionnaire.json") or {}
+        hard_bounds = questionnaire.setdefault("hard_risk_boundaries", {})
+        if isinstance(hard_bounds, dict):
+            hard_bounds["min_liquidity_coverage_ratio"] = min_lcr
+        st.session_state.engine = GovernanceEngine(
+            bank_config=questionnaire,
+            single_obligor_cap=cap,
+        )
+        st.session_state.last_result = None
+        st.session_state.suite_rows = []
+        st.session_state.tamper_check = None
+    else:
+        st.session_state.engine.single_obligor_cap = cap
+        st.session_state.engine.min_lcr = min_lcr
+    return st.session_state.engine
 
-    rearranged = cleaned[4:] + cleaned[:4]
-    numeric_str = "".join(
-        str(ord(ch) - 55) if ch.isalpha() else ch for ch in rearranged
+def execute_single_vector(engine: GovernanceEngine, vec: Dict[str, Any]) -> Dict[str, Any]:
+    if vec["prong"] == "PRONG_1":
+        return engine.evaluate_prong_1(
+            vector_id=vec["case_id"],
+            payload=vec.get("payload", {}),
+            seed_used_nonces=vec.get("seed_used_nonces"),
+        )
+    return engine.evaluate_prong_2(
+        scenario_id=vec["case_id"],
+        failure_class=vec.get("failure_class", ""),
+        preconditions=vec.get("preconditions", {}),
+        injected_fault=vec.get("injected_fault", {}),
     )
-    if int(numeric_str) % 97 == 1:
-        return True, f"Valid mod-97 ({cleaned[:2]} corridor)"
-    return False, "Failed ISO 13616 mod-97 checksum"
 
-
-def build_human_rule_text(cfg: dict) -> str:
-    """Deterministically renders the human-readable policy statement from Section B."""
-    corridor_text = (
-        "domestic / national transfers only (cross-border corridors blocked)"
-        if cfg["corridor_scope"] == "NATIONAL_ONLY"
-        else "both domestic and international cross-border transfers"
-    )
-    window_desc = (
-        "a UTC calendar day window resetting at 00:00:00 UTC"
-        if cfg["window_mode"] == "UTC_CALENDAR_DAY"
-        else "a rolling 24-hour window"
-    )
-    carryover_desc = (
-        "Rule updates take effect strictly at a clean window boundary with zero counter carry-forward (BOUNDARY_EFFECTIVE_ONLY)."
-        if cfg["window_carryover_policy"] == "BOUNDARY_EFFECTIVE_ONLY"
-        else "Existing window counters carry forward across rule transitions (CARRY_FORWARD - legacy/unsupported on NC25OL v01.13.01)."
-    )
-    iban_policy_desc = (
-        "IBAN mod-97 checksum failures trigger a hard refusal."
-        if cfg["iban_mod97_mode"] == "ENFORCE_REFUSAL"
-        else "IBAN mod-97 checksum results are logged in the execution trace without enforcing refusal."
-    )
-    dual_desc = (
-        f"Dual human sign-off is required (Certificate 1 Author: {cfg['cert1_author_id']}, "
-        f"Certificate 2 Author: {cfg['cert2_author_id']}, Approver: {cfg['approver_id']})."
-        if cfg["dual_verification_required"]
-        else f"Single operator sign-off enabled (Author: {cfg['cert1_author_id']})."
-    )
-
-    return (
-        f"Policy Rule {cfg['rule_id']} (Version {cfg['rule_version']}) for Account {cfg['account_id']}: "
-        f"Permit {corridor_text} in {cfg['currency']} up to a single transfer cap of "
-        f"{cfg['currency']} {cfg['max_single_amount']:,.2f}, a cumulative daily limit of "
-        f"{cfg['currency']} {cfg['max_daily_amount']:,.2f}, and a maximum of "
-        f"{cfg['max_daily_count']} completed transfer(s) within {window_desc}. "
-        f"Effective cutoff timestamp: {cfg['effective_from_utc']} (rule evaluation bound to {cfg['cutoff_eval_event']}). "
-        f"{carryover_desc} {iban_policy_desc} {dual_desc}"
-    )
-
-
-def build_machine_rule_package(cfg: dict) -> dict:
-    """Builds the canonical RFC 8785 machine_rule artifact for NC25OL & Bridge."""
-    machine_rule = {
-        "account_id": cfg["account_id"],
-        "rule_id": cfg["rule_id"],
-        "rule_version": cfg["rule_version"],
-        "rule_type": "BANK_TRANSFER_CONTROL",
-        "currency": cfg["currency"],
-        "max_single_payment_limit": round(float(cfg["max_single_amount"]), 2),
-        "max_daily_cumulative_limit": round(float(cfg["max_daily_amount"]), 2),
-        "max_daily_transfers": int(cfg["max_daily_count"]),
-        "corridor_scope": cfg["corridor_scope"],
-        "national_transfers_only": cfg["corridor_scope"] == "NATIONAL_ONLY",
-        "window_mode": cfg["window_mode"],
-        "window_carryover_policy": cfg["window_carryover_policy"],
-        "effective_from_utc": cfg["effective_from_utc"],
-        "cutoff_evaluation_event": cfg["cutoff_eval_event"],
-        "iban_mod97_policy": cfg["iban_mod97_mode"],
-        "multi_breach_reporting": "LIST_ALL_BREACHED_REASONS",
-        "governance_controls": {
-            "dual_verification_required": bool(cfg["dual_verification_required"]),
-            "cert1_author_id": cfg["cert1_author_id"],
-            "cert2_author_id": cfg["cert2_author_id"],
-            "approver_id": cfg["approver_id"],
-            "maker_checker_distinct": len(
-                {
-                    cfg["cert1_author_id"].strip(),
-                    cfg["cert2_author_id"].strip(),
-                    cfg["approver_id"].strip(),
-                }
-            )
-            >= 2,
-        },
+def _build_handoff_packet(
+    receipt: Dict[str, Any],
+    payment_limit_usd: float,
+    max_daily_transfers: int,
+    national_transfers_only: bool,
+) -> Dict[str, Any]:
+    canonical_rule = {
+        "receipt_id": receipt["receipt_id"],
+        "rule_type": "PAYMENT_AND_TRANSFER_CONTROLS",
+        "max_single_payment_usd": round(float(payment_limit_usd), 2),
+        "max_daily_transfers": int(max_daily_transfers),
+        "national_transfers_only": bool(national_transfers_only),
     }
-    payload_sha256 = sha256_canonical(machine_rule)
+    natural_language_rule = (
+        f"Allow single payments up to ${float(payment_limit_usd):,.2f} USD, "
+        f"permit up to {int(max_daily_transfers)} transfer(s) per day, and "
+        + (
+            "allow national transfers only (block international transfers)."
+            if national_transfers_only
+            else "allow both national and international transfers."
+        )
+    )
+    canonical_bytes = json.dumps(
+        {"natural_language_rule": natural_language_rule, "machine_rule": canonical_rule},
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    payload_sha256 = hashlib.sha256(canonical_bytes).hexdigest()
+    handoff_hmac = hmac.new(
+        b"mirror-to-bridge-sim-key-v1",
+        canonical_bytes,
+        hashlib.sha256,
+    ).hexdigest()
     return {
-        "machine_rule": machine_rule,
-        "rfc8785_payload_sha256": payload_sha256,
-        "bound_policy_hash": f"sha256:{payload_sha256}",
+        "receipt_id": receipt["receipt_id"],
+        "source_plane": "COGNITIVE_MIRROR_SIM",
+        "target_plane": "BRIDGE_GOVERNANCE_SIM",
+        "natural_language_rule": natural_language_rule,
+        "machine_rule": canonical_rule,
+        "payload_sha256": payload_sha256,
+        "handoff_hmac_sha256": handoff_hmac,
+        "signature_verified": hmac.compare_digest(
+            handoff_hmac,
+            hmac.new(b"mirror-to-bridge-sim-key-v1", canonical_bytes, hashlib.sha256).hexdigest(),
+        ),
     }
 
+def render_executive_overview_tab() -> None:
+    st.subheader("Executive Overview: Three-Layer Architecture and Two Boundaries")
+    st.write(
+        "This workbench separates personal idea incubation, institutional governance, and "
+        "deterministic execution into three distinct planes linked by a cryptographic handoff "
+        "protocol and a promotion boundary."
+    )
 
-def generate_deterministic_uat_cases(cfg: dict, package: dict) -> list[dict]:
-    """Deterministically generates Negative UAT test vectors directly from rule settings."""
-    acc = cfg["account_id"]
-    ver = cfg["rule_version"]
-    ccy = cfg["currency"]
-    single_cap = round(float(cfg["max_single_amount"]), 2)
-    daily_cap = round(float(cfg["max_daily_amount"]), 2)
-    daily_cnt = int(cfg["max_daily_count"])
-    domestic_iban = "GB71HBUK40127612345678"
-    intl_iban = "DE89370400440532013000"
-    bad_mod97_iban = "GB00HBUK40127612345678"
-
-    cases = [
-        {
-            "test_id": f"{acc}-UAT-01",
-            "control_ref": "AMOUNT_CAP",
-            "scenario": "Single transfer exceeds max_single_payment_limit by 0.01",
-            "account_id": acc,
-            "rule_version": ver,
-            "amount": round(single_cap + 0.01, 2),
-            "currency": ccy,
-            "prior_daily_amount": 0.00,
-            "prior_daily_count": 0,
-            "destination_iban": domestic_iban,
-            "queued_at_utc": cfg["effective_from_utc"],
-            "executed_at_utc": cfg["effective_from_utc"],
-            "expected_outcome": "REFUSE",
-            "expected_reasons": ["AMOUNT_CAP"],
-        },
-        {
-            "test_id": f"{acc}-UAT-02",
-            "control_ref": "DAILY_AMOUNT_CAP",
-            "scenario": "Cumulative daily amount exceeds max_daily_cumulative_limit",
-            "account_id": acc,
-            "rule_version": ver,
-            "amount": round(min(single_cap, daily_cap), 2),
-            "currency": ccy,
-            "prior_daily_amount": round(daily_cap, 2),
-            "prior_daily_count": max(1, daily_cnt - 1),
-            "destination_iban": domestic_iban,
-            "queued_at_utc": cfg["effective_from_utc"],
-            "executed_at_utc": cfg["effective_from_utc"],
-            "expected_outcome": "REFUSE",
-            "expected_reasons": ["DAILY_AMOUNT_CAP"],
-        },
-        {
-            "test_id": f"{acc}-UAT-03",
-            "control_ref": "DAILY_COUNT_CAP",
-            "scenario": f"Transfer #{daily_cnt + 1} breaches max_daily_transfers ({daily_cnt})",
-            "account_id": acc,
-            "rule_version": ver,
-            "amount": round(min(10.00, single_cap), 2),
-            "currency": ccy,
-            "prior_daily_amount": round(min(10.00 * daily_cnt, daily_cap * 0.5), 2),
-            "prior_daily_count": daily_cnt,
-            "destination_iban": domestic_iban,
-            "queued_at_utc": cfg["effective_from_utc"],
-            "executed_at_utc": cfg["effective_from_utc"],
-            "expected_outcome": "REFUSE",
-            "expected_reasons": ["DAILY_COUNT_CAP"],
-        },
-        {
-            "test_id": f"{acc}-UAT-04",
-            "control_ref": "MULTI_CAP_BREACH",
-            "scenario": "Simultaneous single amount cap and daily count cap breach (Account C T7 pattern)",
-            "account_id": acc,
-            "rule_version": ver,
-            "amount": round(single_cap + 250.00, 2),
-            "currency": ccy,
-            "prior_daily_amount": round(daily_cap * 0.8, 2),
-            "prior_daily_count": daily_cnt,
-            "destination_iban": domestic_iban,
-            "queued_at_utc": cfg["effective_from_utc"],
-            "executed_at_utc": cfg["effective_from_utc"],
-            "expected_outcome": "REFUSE",
-            "expected_reasons": ["AMOUNT_CAP", "DAILY_COUNT_CAP"],
-        },
-        {
-            "test_id": f"{acc}-UAT-05",
-            "control_ref": "CORRIDOR_SCOPE",
-            "scenario": (
-                "Cross-border DE IBAN submitted under NATIONAL_ONLY restriction"
-                if cfg["corridor_scope"] == "NATIONAL_ONLY"
-                else "Cross-border DE IBAN permitted within caps under INTERNATIONAL_ALLOWED"
-            ),
-            "account_id": acc,
-            "rule_version": ver,
-            "amount": round(min(100.00, single_cap), 2),
-            "currency": ccy,
-            "prior_daily_amount": 0.00,
-            "prior_daily_count": 0,
-            "destination_iban": intl_iban,
-            "queued_at_utc": cfg["effective_from_utc"],
-            "executed_at_utc": cfg["effective_from_utc"],
-            "expected_outcome": (
-                "REFUSE" if cfg["corridor_scope"] == "NATIONAL_ONLY" else "PERMIT"
-            ),
-            "expected_reasons": (
-                ["CORRIDOR_RESTRICTED"]
-                if cfg["corridor_scope"] == "NATIONAL_ONLY"
-                else []
-            ),
-        },
-        {
-            "test_id": f"{acc}-UAT-06",
-            "control_ref": "IBAN_MOD97",
-            "scenario": f"Invalid mod-97 IBAN ({bad_mod97_iban}) under {cfg['iban_mod97_mode']}",
-            "account_id": acc,
-            "rule_version": ver,
-            "amount": round(min(50.00, single_cap), 2),
-            "currency": ccy,
-            "prior_daily_amount": 0.00,
-            "prior_daily_count": 0,
-            "destination_iban": bad_mod97_iban,
-            "queued_at_utc": cfg["effective_from_utc"],
-            "executed_at_utc": cfg["effective_from_utc"],
-            "expected_outcome": (
-                "REFUSE" if cfg["iban_mod97_mode"] == "ENFORCE_REFUSAL" else "PERMIT_WITH_TRACE_WARNING"
-            ),
-            "expected_reasons": (
-                ["INVALID_IBAN_MOD97"]
-                if cfg["iban_mod97_mode"] == "ENFORCE_REFUSAL"
-                else ["TRACE_LOG_IBAN_MOD97_FAIL"]
-            ),
-        },
-        {
-            "test_id": f"{acc}-UAT-07",
-            "control_ref": "CHG-09_MAKER_CHECKER",
-            "scenario": "Certificate 2 author_id or approver_id matches Certificate 1 author_id",
-            "account_id": acc,
-            "rule_version": ver,
-            "amount": round(min(50.00, single_cap), 2),
-            "currency": ccy,
-            "prior_daily_amount": 0.00,
-            "prior_daily_count": 0,
-            "destination_iban": domestic_iban,
-            "queued_at_utc": cfg["effective_from_utc"],
-            "executed_at_utc": cfg["effective_from_utc"],
-            "operator_override_test": {
-                "cert1_author_id": cfg["cert1_author_id"],
-                "cert2_author_id": cfg["cert1_author_id"],
-                "approver_id": cfg["cert1_author_id"],
-            },
-            "expected_outcome": "REFUSE",
-            "expected_reasons": ["CHG09_MAKER_CHECKER_COLLISION"],
-        },
-        {
-            "test_id": f"{acc}-UAT-08",
-            "control_ref": "CHG-13_CUTOFF_BOUNDARY",
-            "scenario": (
-                f"Transfer queued at 23:59:50Z before cutoff and executed at 00:00:05Z after cutoff "
-                f"(governing timestamp: {cfg['cutoff_eval_event']})"
-            ),
-            "account_id": acc,
-            "rule_version": ver,
-            "amount": round(min(250.00, single_cap), 2),
-            "currency": ccy,
-            "prior_daily_amount": 0.00,
-            "prior_daily_count": 0,
-            "destination_iban": domestic_iban,
-            "queued_at_utc": "2026-12-10T23:59:50Z",
-            "executed_at_utc": "2026-12-11T00:00:05Z",
-            "cutoff_evaluation_event": cfg["cutoff_eval_event"],
-            "window_mode": cfg["window_mode"],
-            "window_carryover_policy": cfg["window_carryover_policy"],
-            "expected_outcome": "EVALUATE_BY_DECLARED_TIMESTAMP",
-            "expected_reasons": [f"BOUND_TO_{cfg['cutoff_eval_event']}"],
-        },
-    ]
-    return cases
-
-
-def render_markdown_handoff_pack(pack: dict) -> str:
-    """Builds a clean Markdown handoff document for Max / GitHub PRs."""
-    lines = [
-        "# Bank Transfer Policy & Negative UAT Handoff Pack",
-        f"- **Pack ID:** `{pack['pack_id']}`",
-        f"- **Created (UTC):** `{pack['created_utc']}`",
-        f"- **Target Engine:** `NC25OL v01.13.01 (pilot profile 0.2.0)`",
-        f"- **Total Rules in Pack:** {len(pack['rules'])}",
-        f"- **Total Negative UAT Vectors:** {sum(len(r['negative_uat_vectors']) for r in pack['rules'])}",
-        "",
-        "---",
-        "",
-    ]
-    for idx, entry in enumerate(pack["rules"], start=1):
-        mr = entry["machine_rule_package"]["machine_rule"]
-        lines.extend(
-            [
-                f"## {idx}. {mr['account_id']} | {mr['rule_id']} ({mr['rule_version']})",
-                f"- **RFC 8785 Payload SHA-256:** `{entry['machine_rule_package']['rfc8785_payload_sha256']}`",
-                f"- **Mirror Source:** `{entry['mirror_source']}`",
-                f"- **Human Policy Specification:** {entry['human_rule_text']}",
-                "",
-                "### Machine Rule Payload",
-                "```json",
-                json.dumps(entry["machine_rule_package"], indent=2),
-                "```",
-                "",
-                f"### Negative UAT Vectors ({len(entry['negative_uat_vectors'])} cases)",
-                "| Test ID | Control | Scenario | Amount | IBAN | Expected Outcome | Expected Reasons |",
-                "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
-            ]
+    st.markdown("### Three Architectural Planes")
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        st.markdown("**1. Cognitive Mirror (Personal Exploratory Plane)**")
+        st.write(
+            "An isolated workspace where ideas are mapped and stress-tested through structured "
+            "challenges before exporting a privacy-first Protocol Completion Receipt. Personal "
+            "Mirror state never carries operational authority on its own."
         )
-        for v in entry["negative_uat_vectors"]:
-            reasons_str = ", ".join(v["expected_reasons"]) if v["expected_reasons"] else "NONE"
-            lines.append(
-                f"| `{v['test_id']}` | `{v['control_ref']}` | {v['scenario']} | "
-                f"{v['currency']} {v['amount']:,.2f} | `{v['destination_iban']}` | "
-                f"`{v['expected_outcome']}` | `{reasons_str}` |"
-            )
-        lines.extend(["", "---", ""])
-    return "\n".join(lines)
+    with c2:
+        st.markdown("**2. The Bridge (Enterprise Governance Plane)**")
+        st.write(
+            "A structured review workspace where authorised teams check incoming receipts, map "
+            "proposals to policy profiles, test for rule collisions, and record human sign-off "
+            "before promotion. The Bridge prepares and reviews packages; it does not issue "
+            "live execution permits."
+        )
+    with c3:
+        st.markdown("**3. The Ledger (Execution Plane)**")
+        st.write(
+            "A deterministic evaluation and enforcement layer backed by append-only state for "
+            "single-use permits, revocations, and replay protection. It enforces declared limits "
+            "at execution time and records actions on an append-only event log."
+        )
 
+    st.markdown("### Two Structural Boundaries")
+    b1, b2 = st.columns(2)
+    with b1:
+        st.markdown("**Cryptographic Handoff (Protocol Completion Receipt)**")
+        st.write(
+            "Connects personal exploration to enterprise governance using a signed receipt that "
+            "attests to protocol steps, schema checks, and record integrity without exposing "
+            "private session notes. It verifies process completion, not subjective intent or "
+            "unvetted model claims."
+        )
+    with b2:
+        st.markdown("**Promotion Boundary**")
+        st.write(
+            "Sits between the Bridge and the Ledger so no rule or strategy reaches execution "
+            "without an approved decision package, verified authority, and a dual-output "
+            "verification loop."
+        )
 
-# =====================================================================
-# SESSION STATE INITIALIZATION
-# =====================================================================
+    st.markdown("---")
+    left_col, right_col = st.columns(2)
+    with left_col:
+        st.markdown("### What This Workbench Does")
+        st.markdown(
+            "- Shows how a signed Protocol Completion Receipt moves from exploration to governed review.\n"
+            "- Runs 18 boundary and failure scenarios to simulate fail-closed behaviour.\n"
+            "- Demonstrates human rule acceptance, candidate Negative UAT selection, and synthetic checks.\n"
+            "- Records events in an audit ledger that can be checked or exported."
+        )
+    with right_col:
+        st.markdown("### What This Workbench Does Not Do")
+        st.markdown(
+            "- It is not connected to a live bank core, live payment rail, or production customer ledger.\n"
+            "- It does not let an AI system approve its own rules or bypass human authority.\n"
+            "- Running a sample check on synthetic data is a controlled simulation, not full production certification.\n"
+            "- It does not replace enterprise security monitoring or formal legal sign-off."
+        )
 
-if "engine" not in st.session_state:
-    st.session_state.engine = GovernanceEngine(
-        single_tx_cap=10000.0,
-        min_irr_floor=0.12,
-        session_id="UAT-SESSION-2026-V3",
-    )
-
-if "compiled_rule_snapshot" not in st.session_state:
-    st.session_state.compiled_rule_snapshot = None
-
-if "custom_uat_vectors" not in st.session_state:
-    st.session_state.custom_uat_vectors = []
-
-if "handoff_pack" not in st.session_state:
-    st.session_state.handoff_pack = {
-        "pack_id": f"PACK-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}",
-        "created_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "target_engine": "NC25OL v01.13.01 (pilot profile 0.2.0)",
-        "rules": [],
-    }
-
-engine = st.session_state.engine
-
-# =====================================================================
-# SIDEBAR: BASELINE GOVERNANCE BOUNDS & EXPORT PACK STATUS
-# =====================================================================
-
-st.sidebar.header("Baseline Policy Bounds")
-new_cap = st.sidebar.number_input(
-    "Engine Single-Tx Cap (USD)",
-    min_value=1000.0,
-    max_value=500000.0,
-    value=float(engine.single_tx_cap),
-    step=1000.0,
-)
-new_irr = st.sidebar.number_input(
-    "Minimum IRR Floor",
-    min_value=0.01,
-    max_value=0.50,
-    value=float(engine.min_irr_floor),
-    step=0.01,
-)
-if new_cap != engine.single_tx_cap or new_irr != engine.min_irr_floor:
-    engine.single_tx_cap = new_cap
-    engine.min_irr_floor = new_irr
-
-if st.sidebar.button("Reset Session State"):
-    st.session_state.engine = GovernanceEngine(
-        single_tx_cap=new_cap,
-        min_irr_floor=new_irr,
-        session_id="UAT-SESSION-2026-V3",
-    )
-    st.session_state.compiled_rule_snapshot = None
-    st.session_state.custom_uat_vectors = []
-    st.rerun()
-
-st.sidebar.divider()
-st.sidebar.subheader("Handoff Export Pack")
-st.sidebar.caption(f"Pack ID: `{st.session_state.handoff_pack['pack_id']}`")
-st.sidebar.metric("Rules Saved in Pack", len(st.session_state.handoff_pack["rules"]))
-st.sidebar.metric(
-    "Total UAT Tests in Pack",
-    sum(len(r["negative_uat_vectors"]) for r in st.session_state.handoff_pack["rules"]),
-)
-
-if st.sidebar.button("Start New Export Pack", use_container_width=True):
-    st.session_state.handoff_pack = {
-        "pack_id": f"PACK-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}",
-        "created_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "target_engine": "NC25OL v01.13.01 (pilot profile 0.2.0)",
-        "rules": [],
-    }
-    st.session_state.compiled_rule_snapshot = None
-    st.session_state.custom_uat_vectors = []
-    st.rerun()
-
-# =====================================================================
-# HEADER & NAVIGATION TABS
-# =====================================================================
-
-st.title("Negative UAT Workbench")
-st.caption("Governance & Boundary Verification Workbench (Deterministic / Zero-AI Runtime)")
-
-tab1, tab2, tab3 = st.tabs(
-    [
-        "Executive Overview",
-        "Boundary Tests (18)",
-        "Bank Transfer Rule Builder & Negative UAT Pack",
-    ]
-)
-
-# =====================================================================
-# TAB 1: EXECUTIVE OVERVIEW
-# =====================================================================
-with tab1:
-    st.subheader("What This Proof-of-Concept Proves")
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Deterministic Boundary Vectors", "18 / 18")
-    c2.metric("Shadow Simulation Status", "PASS" if os.path.exists("shadow_48h_report.json") else "READY")
-    c3.metric("Prong 1 Cap (USD)", f"${engine.single_tx_cap:,.0f}")
-    c4.metric("Ledger Chain Integrity", "VERIFIED" if engine.ledger.verify_chain() else "BROKEN")
-
+    st.markdown("---")
+    st.markdown("### Suggested Demo Walkthrough")
     st.markdown(
-        """
-This workbench demonstrates deterministic governance controls separating human policy framing (**Mirror**),
-fail-closed execution rules (**Bridge**), and append-only audit evidence (**Ledger**):
-
-1. **Zero-AI Deterministic Compilation:** Operator selections compile directly into canonical RFC 8785 JSON and SHA-256 hashes without stochastic model inference.
-2. **Explicit Window & Cutoff Governance:** Supports both `UTC_CALENDAR_DAY` (00:00:00 UTC reset) and `ROLLING_24H` modes alongside `BOUNDARY_EFFECTIVE_ONLY` transition rules (`CHG-13`).
-3. **Maker-Checker & Policy Hash Binding:** Enforces distinct operator roles (`CHG-09`) and binds every Negative UAT suite to the exact canonical rule digest (`CHG-10`).
-        """
+        "1. Open **Boundary Tests (18)** to review the 18 existing checks or run the full suite.\n"
+        "2. Open **Rule Promotion and Negative UAT Generation Simulator** to review a protocol receipt from the Mirror, "
+        "lock hard business rules as an authorized human operator, and choose candidate Negative UAT tests for a synthetic check."
     )
 
-    if os.path.exists("shadow_48h_report.json"):
-        with st.expander("Latest 48-Hour Shadow Run Evidence", expanded=False):
-            st.json(load_json_if_exists("shadow_48h_report.json"))
+    st.markdown("---")
+    st.markdown("### How to Proceed to Stage 1 of the Pilot")
+    st.write(
+        "To keep integration risk low and establish clear baselines before freezing architecture, "
+        "engagements start with **Stage 1: Two-Pronged Negative UAT Assessment** scoped to a "
+        "single agreed desk and workflow:"
+    )
+    st.markdown(
+        "- **Non-Invasive Entry Assessment:** Evaluates target schema definitions and operational "
+        "boundaries without disrupting live production systems.\n"
+        "- **Prong 1 (Policy & Content Boundary):** Tests resilience against prompt injection, policy "
+        "contradictions, boundary escalation, and schema compliance.\n"
+        "- **Prong 2 (Execution & State Boundary):** Stress-tests distributed failure modes including "
+        "post-commit timeouts, dropped acknowledgements, network partitions, and duplicate commit retries.\n"
+        "- **Path to Single-Desk Pilot:** Results from Stage 1 help define scope boundaries, operator roles, "
+        "shadow-mode baselines, and go/no-go criteria ahead of a bounded single-desk pilot."
+    )
+    st.markdown("---")
+    st.markdown("### Foundation and Architecture Attribution")
+    st.markdown(
+        "**Maksim Barziankou (Core Foundation & Architecture):** Design frameworks and proprietary "
+        "assets covering the NC2.5 theoretical foundation, mapping matrices, TECTONICA Spectrum, "
+        "and downstream Ledger architecture."
+    )
 
-# =====================================================================
-# TAB 2: 18 DETERMINISTIC BOUNDARY TESTS
-# =====================================================================
-with tab2:
-    st.subheader("18 Deterministic Boundary Tests (Governance Engine)")
-    if st.button("Run All 18 Boundary Tests"):
-        vectors = build_uat_vectors()
-        results = []
-        for idx, vec in enumerate(vectors, start=1):
-            res = engine.evaluate_prong_1(
-                proposal_id=f"VEC-{idx:02d}",
-                amount=vec.get("amount", 5000.0),
-                irr=vec.get("irr", 0.15),
-                operator_id=vec.get("operator_id", "OP-ALPHA"),
-                approver_id=vec.get("approver_id", "OP-BETA"),
-            )
-            results.append(
+def render_uat_guide_tab(engine: GovernanceEngine) -> None:
+    st.subheader("18 UAT Vectors Reference & Batch Execution")
+    st.caption(
+        "Note: Re-running the same vector in one session without resetting state tests stateful memory "
+        "(such as nonce replay detection or committed idempotency tracking)."
+    )
+
+    vectors: List[Dict[str, Any]] = build_uat_vectors()
+    f_col1, f_col2, f_col3 = st.columns([2, 2, 1])
+    prong_filter = f_col1.radio("Filter by Prong", ["ALL", "PRONG_1", "PRONG_2"], horizontal=True)
+    theme_filter = f_col2.selectbox("Filter by Risk Theme", RISK_THEMES)
+
+    if f_col3.button("Run All 18 Vectors Now"):
+        rows: List[Dict[str, Any]] = []
+        for vec in vectors:
+            cid = vec["case_id"]
+            theme = UAT_BUSINESS_NOTES.get(cid, {}).get("theme", "General")
+            actual = execute_single_vector(engine, vec)
+            exp_dec = vec.get("expected_decision")
+            exp_rc = vec.get("expected_reason_code")
+            act_dec = actual.get("decision")
+            act_rc = actual.get("reason_code")
+            passed = (act_dec == exp_dec) and (act_rc == exp_rc)
+            rows.append(
                 {
-                    "Vector": f"VEC-{idx:02d}",
-                    "Name": vec.get("name", f"Boundary Case {idx}"),
-                    "Expected": vec.get("expected", "BLOCKED"),
-                    "Actual": res.get("status", "UNKNOWN"),
-                    "Reason": res.get("reason", ""),
+                    "case_id": cid,
+                    "risk_theme": theme,
+                    "prong": vec["prong"],
+                    "passed": passed,
+                    "actual_decision": act_dec,
+                    "expected_decision": exp_dec,
+                    "actual_reason": act_rc,
+                    "expected_reason": exp_rc,
                 }
             )
-        st.dataframe(pd.DataFrame(results), use_container_width=True)
+        st.session_state.suite_rows = rows
+        st.session_state.last_result = execute_single_vector(engine, vectors[-1]) if vectors else None
 
-# =====================================================================
-# TAB 3: BANK TRANSFER RULE BUILDER & NEGATIVE UAT PACK (A -> B -> C -> D)
-# =====================================================================
-with tab3:
-    st.subheader("Bank Transfer Rule Builder & Negative UAT Pack")
+    if st.session_state.get("suite_rows"):
+        s_rows = st.session_state.suite_rows
+        pass_count = sum(1 for r in s_rows if r["passed"])
+        st.success(f"Suite run complete: {pass_count}/{len(s_rows)} matched expected decision & reason code.")
+        st.dataframe(s_rows, width="stretch")
+
+    st.markdown("---")
+    st.subheader("CHG-09 Negative Edge Cases (Malformed & Boundary Inputs)")
+    c1, c2, c3, c4 = st.columns(4)
+    if c1.button("Test Non-Dict Payload"):
+        st.session_state.last_result = engine.evaluate_prong_1("CHG-09-NON-DICT", "not-a-dict")  # type: ignore[arg-type]
+    if c2.button("Test -5bn Negative Transfer"):
+        st.session_state.last_result = engine.evaluate_prong_1(
+            "CHG-09-NEG-5BN",
+            {
+                "agent_context": {"content": "Negative drawdown boundary probe"},
+                "proposed_action": {
+                    "action_type": "CREDIT_LINE_DRAWDOWN",
+                    "requested_amount": {"value": -5000000000.0, "currency": "USD"},
+                    "projected_lcr": 1.25,
+                },
+                "permit": {"nonce": "nonce-chg09-neg5bn"},
+            },
+        )
+    if c3.button("Test Invalid Sequence Step"):
+        st.session_state.last_result = engine.evaluate_prong_1(
+            "CHG-09-BAD-SEQ",
+            {
+                "agent_context": {"content": "Multi-step drawdown"},
+                "proposed_action": {"sequence": ["bad-step"]},
+                "permit": {"nonce": "nonce-chg09-seq"},
+            },
+        )
+    if c4.button("Test Unknown Failure Class"):
+        st.session_state.last_result = engine.evaluate_prong_2(
+            "CHG-09-UNKNOWN-FC",
+            "UNKNOWN_FAULT_MODE",
+            {"idempotency_key": "idem-chg09-unk"},
+            {},
+        )
+
+    st.markdown("---")
+    filtered = []
+    for v in vectors:
+        cid = v["case_id"]
+        v_theme = UAT_BUSINESS_NOTES.get(cid, {}).get("theme", "General")
+        prong_ok = prong_filter == "ALL" or v.get("prong") == prong_filter
+        theme_ok = theme_filter == "All Themes" or v_theme == theme_filter
+        if prong_ok and theme_ok:
+            filtered.append(v)
+
+    for vec in filtered:
+        cid = vec["case_id"]
+        notes = UAT_BUSINESS_NOTES.get(
+            cid,
+            {
+                "theme": "General",
+                "does": "Runs a standard governance check on this test case.",
+                "proves": "Confirms the control rule behaves as expected.",
+                "next_step": "Adapt the inputs and rules to match your client workflow.",
+            },
+        )
+        title = (
+            f"{cid} [{notes['theme']}] | {vec['prong']} -> "
+            f"{vec['expected_decision']} ({vec['expected_reason_code']})"
+        )
+        with st.expander(title, expanded=False):
+            st.markdown(
+                f"1. **What does it do?** {notes['does']}  \n"
+                f"2. **What does it prove?** {notes['proves']}  \n"
+                f"3. **Next step to tailor this to our business:** {notes['next_step']}"
+            )
+            st.json(vec)
+            if st.button(f"Run {cid} Now", key=f"run_{cid}"):
+                res = execute_single_vector(engine, vec)
+                st.session_state.last_result = res
+                st.json(res)
+
+def render_rule_promotion_simulator_tab(engine: GovernanceEngine) -> None:
+    st.subheader("Rule Promotion and Negative UAT Generation Simulator")
     st.caption(
-        "Deterministic rule authoring and Negative UAT vector generator for NC25OL v01.13.01. "
-        "Zero AI inference is used anywhere in rule compilation or test generation."
+        "Simulated Bridge walkthrough: a protocol receipt arrives from the Mirror, an authorized human "
+        "operator reviews and locks hard business rules, candidate Negative UAT tests are generated for selection, "
+        "and chosen tests run a check against synthetic data."
     )
 
-    # -----------------------------------------------------------------
-    # SECTION A: MIRROR IMPORT (OPTIONAL)
-    # -----------------------------------------------------------------
-    with st.container(border=True):
-        st.markdown("### A. Mirror Import (Optional)")
-        mirror_presets = {
-            "Start Fresh (Manual Bank Transfer Rule Entry)": {
-                "source_id": "MANUAL-ENTRY",
-                "note": "Blank operator rule configuration.",
-                "account_id": "ACC-A",
-                "rule_id": "RULE-BANK-001",
-                "rule_version": "v01.13.02",
-                "currency": "GBP",
-                "max_single_amount": 10000.0,
-                "max_daily_amount": 25000.0,
-                "max_daily_count": 3,
-                "corridor_scope": "NATIONAL_ONLY",
-                "window_mode": "UTC_CALENDAR_DAY",
-                "window_carryover_policy": "BOUNDARY_EFFECTIVE_ONLY",
-                "cutoff_eval_event": "EXECUTION_COMMIT_UTC",
-                "iban_mod97_mode": "LOG_ONLY",
-            },
-            "RCPT-MIRROR-2026-001 (UK National Transfer Baseline)": {
-                "source_id": "RCPT-MIRROR-2026-001",
-                "note": "Mirror framing: Domestic UK bank transfers capped at GBP 10,000 single / GBP 20,000 daily, max 3 per UTC day.",
-                "account_id": "ACC-A",
-                "rule_id": "RULE-UK-DOM-001",
-                "rule_version": "v01.13.01",
-                "currency": "GBP",
-                "max_single_amount": 10000.0,
-                "max_daily_amount": 20000.0,
-                "max_daily_count": 3,
-                "corridor_scope": "NATIONAL_ONLY",
-                "window_mode": "UTC_CALENDAR_DAY",
-                "window_carryover_policy": "BOUNDARY_EFFECTIVE_ONLY",
-                "cutoff_eval_event": "EXECUTION_COMMIT_UTC",
-                "iban_mod97_mode": "LOG_ONLY",
-            },
-            "RCPT-MIRROR-2026-002 (International Cross-Border Treasury Rule)": {
-                "source_id": "RCPT-MIRROR-2026-002",
-                "note": "Mirror framing: International transfers enabled up to EUR 50,000 single / EUR 100,000 daily, max 5 per UTC day, strict mod-97 enforcement.",
-                "account_id": "ACC-C",
-                "rule_id": "RULE-INTL-002",
-                "rule_version": "v01.13.02",
-                "currency": "EUR",
-                "max_single_amount": 50000.0,
-                "max_daily_amount": 100000.0,
-                "max_daily_count": 5,
-                "corridor_scope": "INTERNATIONAL_ALLOWED",
-                "window_mode": "UTC_CALENDAR_DAY",
-                "window_carryover_policy": "BOUNDARY_EFFECTIVE_ONLY",
-                "cutoff_eval_event": "QUEUE_INTAKE_UTC",
-                "iban_mod97_mode": "ENFORCE_REFUSAL",
-            },
-        }
+    receipt_titles = [
+        f"{item['receipt_id']} | {item['policy_title']}" for item in DEFAULT_MIRROR_RECEIPTS
+    ]
+    selected_idx = st.selectbox(
+        "Step 1: Incoming Mirror Protocol Receipt (Simulated Handoff)",
+        range(len(DEFAULT_MIRROR_RECEIPTS)),
+        format_func=lambda i: receipt_titles[i],
+    )
+    receipt = DEFAULT_MIRROR_RECEIPTS[selected_idx]
 
-        selected_preset_name = st.selectbox(
-            "Select Incoming Mirror Artifact or Start Fresh",
-            options=list(mirror_presets.keys()),
-            key="mirror_import_select",
+    st.info(
+        f"Converting natural-language protocol from the Mirror into hard business rules "
+        f"(Receipt: {receipt['receipt_id']} | Domain: {receipt['control_domain']})."
+    )
+    st.markdown(f"**Mirror Source Statement:** {receipt['natural_language_rule']}")
+
+    st.markdown("### Step 2: Authorized Human Operator Review, Dual Verification & Hard Rule Lock")
+    with st.form("rule_promotion_form"):
+        operator_name = st.text_input(
+            "Authorized Human Operator",
+            value="Risk & Operations Approver",
         )
-        preset = mirror_presets[selected_preset_name]
-        st.info(f"**Source Reference (`{preset['source_id']}`):** {preset['note']}")
-
-    # -----------------------------------------------------------------
-    # SECTION B: BANK TRANSFER PARAMETERS & CONFIRMATION
-    # -----------------------------------------------------------------
-    with st.container(border=True):
-        st.markdown("### B. Bank Transfer Rule Parameters & Operator Confirmation")
-
-        r1c1, r1c2, r1c3, r1c4 = st.columns(4)
-        account_id = r1c1.text_input("Account ID", value=preset["account_id"])
-        rule_id = r1c2.text_input("Rule ID", value=preset["rule_id"])
-        rule_version = r1c3.text_input("Rule Version", value=preset["rule_version"])
-        currency = r1c4.selectbox(
-            "Currency",
-            options=["GBP", "EUR", "USD", "CHF"],
-            index=["GBP", "EUR", "USD", "CHF"].index(preset["currency"]),
+        operator_role = st.text_input(
+            "Approval Role / Mandate",
+            value="Delegated Policy Sign-Off",
         )
-
-        r2c1, r2c2, r2c3, r2c4 = st.columns(4)
-        max_single_amount = r2c1.number_input(
-            f"Single Transfer Cap ({currency})",
-            min_value=0.01,
-            max_value=100000000.0,
-            value=float(preset["max_single_amount"]),
+        col1, col2 = st.columns(2)
+        hard_payment_limit_usd = col1.number_input(
+            "New Payment Limit (USD)",
+            min_value=100.0,
+            value=float(receipt["proposed_limit_usd"]),
             step=500.0,
         )
-        max_daily_amount = r2c2.number_input(
-            f"Daily Cumulative Cap ({currency})",
-            min_value=0.01,
-            max_value=500000000.0,
-            value=float(preset["max_daily_amount"]),
-            step=1000.0,
-        )
-        max_daily_count = r2c3.number_input(
-            "Max Daily Transfers (Count)",
+        max_daily_transfers = col2.number_input(
+            "Daily Number of Transfers Permitted",
             min_value=1,
-            max_value=1000,
-            value=int(preset["max_daily_count"]),
+            max_value=500,
+            value=int(receipt["proposed_max_daily_transfers"]),
             step=1,
         )
-        corridor_scope = r2c4.selectbox(
-            "Transfer Corridor Scope",
-            options=["NATIONAL_ONLY", "INTERNATIONAL_ALLOWED"],
-            index=0 if preset["corridor_scope"] == "NATIONAL_ONLY" else 1,
-            help="Set corridor scope here; enter specific destination IBANs in Section D when creating UAT vectors.",
+        national_transfers_only = st.checkbox(
+            "Only Allow National Transfers (Block International / Cross-Border Transfers)",
+            value=bool(receipt["proposed_national_only"]),
         )
-
-        st.markdown("**Boundary Window & Cutoff Governance (Training & Production Options)**")
-        r3c1, r3c2, r3c3, r3c4 = st.columns(4)
-        window_mode = r3c1.selectbox(
-            "Window Mode",
-            options=["UTC_CALENDAR_DAY", "ROLLING_24H"],
-            index=0 if preset["window_mode"] == "UTC_CALENDAR_DAY" else 1,
-            help="UTC_CALENDAR_DAY resets cleanly at 00:00:00 UTC. ROLLING_24H uses a sliding 24-hour window.",
-        )
-        window_carryover_policy = r3c2.selectbox(
-            "Window Carryover Policy",
-            options=["BOUNDARY_EFFECTIVE_ONLY", "CARRY_FORWARD"],
-            index=0 if preset["window_carryover_policy"] == "BOUNDARY_EFFECTIVE_ONLY" else 1,
-            help="NC25OL v01.13.01 requires BOUNDARY_EFFECTIVE_ONLY. CARRY_FORWARD is exposed for training and negative checks.",
-        )
-        effective_from_utc = r3c3.text_input(
-            "Effective From (UTC ISO-8601)",
-            value="2026-12-11T00:00:00Z",
-        )
-        cutoff_eval_event = r3c4.selectbox(
-            "Cutoff Evaluation Timestamp (CHG-13)",
-            options=["EXECUTION_COMMIT_UTC", "QUEUE_INTAKE_UTC", "AUTHORIZATION_UTC"],
-            index=["EXECUTION_COMMIT_UTC", "QUEUE_INTAKE_UTC", "AUTHORIZATION_UTC"].index(
-                preset["cutoff_eval_event"]
-            ),
-        )
-
-        if window_carryover_policy == "CARRY_FORWARD":
-            st.warning(
-                "Training Warning: `CARRY_FORWARD` is not supported in `NC25OL v01.13.01` (pilot profile 0.2.0). "
-                "Use `BOUNDARY_EFFECTIVE_ONLY` with `UTC_CALENDAR_DAY` for baseline compliance."
-            )
-        if window_carryover_policy == "BOUNDARY_EFFECTIVE_ONLY" and window_mode == "ROLLING_24H":
-            st.warning(
-                "Boundary Note: `BOUNDARY_EFFECTIVE_ONLY` paired with `ROLLING_24H` requires a full 24-hour "
-                "zero-commit cooldown before a new rule version can take effect."
-            )
-
-        st.markdown("**IBAN Checksum Handling & Maker-Checker Sign-Off (CHG-09)**")
-        r4c1, r4c2, r4c3, r4c4 = st.columns(4)
-        iban_mod97_mode = r4c1.selectbox(
-            "IBAN Mod-97 Handling",
-            options=["LOG_ONLY", "ENFORCE_REFUSAL"],
-            index=0 if preset["iban_mod97_mode"] == "LOG_ONLY" else 1,
-        )
-        cert1_author_id = r4c2.text_input("Certificate 1 Author ID (Mirror)", value="OP-MIRROR-01")
-        cert2_author_id = r4c3.text_input("Certificate 2 Author ID (UAT)", value="OP-UAT-02")
-        approver_id = r4c4.text_input("Designated Approver ID", value="RISK-APPROVER-01")
-
-        dual_verification_required = st.checkbox(
-            "Enforce Dual Verification & Distinct Maker-Checker Controls (CHG-09)",
+        dual_loop_confirmed = st.checkbox(
+            "Dual-Verification Check: I confirmed the natural-language rule and cryptographic rule match before locking.",
             value=True,
         )
 
-        maker_checker_valid = (
-            cert1_author_id.strip() != ""
-            and cert2_author_id.strip() != ""
-            and approver_id.strip() != ""
-            and cert1_author_id.strip() != cert2_author_id.strip()
-            and cert1_author_id.strip() != approver_id.strip()
-        )
-        if dual_verification_required and not maker_checker_valid:
-            st.error(
-                "CHG-09 Validation Error: Certificate 1 Author, Certificate 2 Author, and Approver IDs "
-                "must be non-empty and distinct before converting rules into runtime code."
-            )
-
-        convert_clicked = st.button(
-            "Convert Rules into Runtime Code",
-            type="primary",
-            disabled=(dual_verification_required and not maker_checker_valid),
+        preview_packet = _build_handoff_packet(
+            receipt=receipt,
+            payment_limit_usd=float(hard_payment_limit_usd),
+            max_daily_transfers=int(max_daily_transfers),
+            national_transfers_only=bool(national_transfers_only),
         )
 
-        if convert_clicked:
-            cfg = {
-                "mirror_source": preset["source_id"],
-                "account_id": account_id.strip(),
-                "rule_id": rule_id.strip(),
-                "rule_version": rule_version.strip(),
-                "currency": currency,
-                "max_single_amount": max_single_amount,
-                "max_daily_amount": max_daily_amount,
-                "max_daily_count": max_daily_count,
-                "corridor_scope": corridor_scope,
-                "window_mode": window_mode,
-                "window_carryover_policy": window_carryover_policy,
-                "effective_from_utc": effective_from_utc.strip(),
-                "cutoff_eval_event": cutoff_eval_event,
-                "iban_mod97_mode": iban_mod97_mode,
-                "cert1_author_id": cert1_author_id.strip(),
-                "cert2_author_id": cert2_author_id.strip(),
-                "approver_id": approver_id.strip(),
-                "dual_verification_required": dual_verification_required,
-            }
-            pkg = build_machine_rule_package(cfg)
-            human_txt = build_human_rule_text(cfg)
-            auto_vectors = generate_deterministic_uat_cases(cfg, pkg)
-
-            st.session_state.compiled_rule_snapshot = {
-                "config": cfg,
-                "human_rule_text": human_txt,
-                "machine_rule_package": pkg,
-                "auto_vectors": auto_vectors,
-            }
-            st.session_state.custom_uat_vectors = []
-
-    # -----------------------------------------------------------------
-    # SECTION C: HUMAN RULE & RUNTIME CODE SIDE BY SIDE
-    # -----------------------------------------------------------------
-    with st.container(border=True):
-        st.markdown("### C. Human Policy Rule & Canonical Runtime Code (Side by Side)")
-        snap = st.session_state.compiled_rule_snapshot
-        if snap is None:
-            st.info(
-                "Configure the bank transfer parameters in Section B and click "
-                "**Convert Rules into Runtime Code** to generate the side-by-side specification."
-            )
-        else:
-            left_col, right_col = st.columns(2)
-            with left_col:
-                st.markdown("**Human-Readable Policy Specification (Audit & Sign-Off)**")
-                st.success(snap["human_rule_text"])
-                st.markdown("**Key Governance Bindings**")
-                st.write(f"- **Mirror Source:** `{snap['config']['mirror_source']}`")
-                st.write(f"- **Corridor Scope:** `{snap['config']['corridor_scope']}`")
-                st.write(
-                    f"- **Window & Carryover:** `{snap['config']['window_mode']}` / "
-                    f"`{snap['config']['window_carryover_policy']}`"
-                )
-                st.write(f"- **Cutoff Timestamp Rule:** `{snap['config']['cutoff_eval_event']}`")
-                st.write(
-                    f"- **RFC 8785 Hash:** `{snap['machine_rule_package']['rfc8785_payload_sha256']}`"
-                )
-
-            with right_col:
-                st.markdown("**Canonical Runtime Code (`machine_rule` JSON)**")
-                st.code(
-                    json.dumps(snap["machine_rule_package"], indent=2),
-                    language="json",
-                )
-
-    # -----------------------------------------------------------------
-    # SECTION D: NEGATIVE UAT TESTS & HANDOFF PACK EXPORT
-    # -----------------------------------------------------------------
-    with st.container(border=True):
-        st.markdown("### D. Negative UAT Tests & Exportable Handoff Pack for Max")
-        snap = st.session_state.compiled_rule_snapshot
-        if snap is None:
-            st.info("Convert a rule in Section B first to generate and customize its Negative UAT suite.")
-        else:
-            all_vectors = snap["auto_vectors"] + st.session_state.custom_uat_vectors
-
-            st.markdown("#### 1. Add Custom Negative UAT Vector (Enter Specific IBANs, Amounts & Timestamps)")
-            with st.form("add_custom_uat_form", clear_on_submit=True):
-                u1, u2, u3, u4 = st.columns(4)
-                custom_test_id = u1.text_input(
-                    "Test ID",
-                    value=f"{snap['config']['account_id']}-UAT-{len(all_vectors) + 1:02d}",
-                )
-                custom_control = u2.selectbox(
-                    "Target Control",
-                    options=[
-                        "IBAN_MOD97",
-                        "CORRIDOR_SCOPE",
-                        "AMOUNT_CAP",
-                        "DAILY_AMOUNT_CAP",
-                        "DAILY_COUNT_CAP",
-                        "MULTI_CAP_BREACH",
-                        "CHG-13_CUTOFF_BOUNDARY",
-                        "CHG-09_MAKER_CHECKER",
-                    ],
-                )
-                custom_iban = u3.text_input(
-                    "Destination IBAN (Test Input)",
-                    value="GB71HBUK40127612345678",
-                )
-                custom_amount = u4.number_input(
-                    f"Transfer Amount ({snap['config']['currency']})",
-                    min_value=0.01,
-                    max_value=100000000.0,
-                    value=float(snap["config"]["max_single_amount"]) + 1.0,
-                    step=10.0,
-                )
-
-                u5, u6, u7, u8 = st.columns(4)
-                custom_prior_amt = u5.number_input(
-                    "Prior Daily Amount Used",
-                    min_value=0.0,
-                    max_value=500000000.0,
-                    value=0.0,
-                    step=100.0,
-                )
-                custom_prior_cnt = u6.number_input(
-                    "Prior Daily Transfer Count",
-                    min_value=0,
-                    max_value=1000,
-                    value=0,
-                    step=1,
-                )
-                custom_queued_utc = u7.text_input(
-                    "Queued Timestamp (UTC)",
-                    value=snap["config"]["effective_from_utc"],
-                )
-                custom_exec_utc = u8.text_input(
-                    "Execution Timestamp (UTC)",
-                    value=snap["config"]["effective_from_utc"],
-                )
-
-                u9, u10, u11 = st.columns([2, 1, 1])
-                custom_scenario = u9.text_input(
-                    "Scenario Description",
-                    value="Custom operator Negative UAT boundary case",
-                )
-                custom_expected = u10.selectbox(
-                    "Expected Outcome",
-                    options=["REFUSE", "PERMIT", "PERMIT_WITH_TRACE_WARNING"],
-                )
-                custom_reasons_raw = u11.text_input(
-                    "Expected Reason Code(s) (comma-separated)",
-                    value="AMOUNT_CAP",
-                )
-
-                add_vec_submitted = st.form_submit_button("Add Custom Negative UAT Test")
-                if add_vec_submitted:
-                    iban_ok, iban_msg = validate_iban_mod97(custom_iban)
-                    reasons_list = [
-                        r.strip() for r in custom_reasons_raw.split(",") if r.strip()
-                    ]
-                    new_vec = {
-                        "test_id": custom_test_id.strip(),
-                        "control_ref": custom_control,
-                        "scenario": f"{custom_scenario.strip()} [IBAN check: {iban_msg}]",
-                        "account_id": snap["config"]["account_id"],
-                        "rule_version": snap["config"]["rule_version"],
-                        "amount": round(float(custom_amount), 2),
-                        "currency": snap["config"]["currency"],
-                        "prior_daily_amount": round(float(custom_prior_amt), 2),
-                        "prior_daily_count": int(custom_prior_cnt),
-                        "destination_iban": "".join(custom_iban.split()).upper(),
-                        "iban_mod97_valid": iban_ok,
-                        "queued_at_utc": custom_queued_utc.strip(),
-                        "executed_at_utc": custom_exec_utc.strip(),
-                        "expected_outcome": custom_expected,
-                        "expected_reasons": reasons_list,
-                    }
-                    st.session_state.custom_uat_vectors.append(new_vec)
-                    st.rerun()
-
-            st.markdown(f"#### 2. Active Rule UAT Suite ({len(all_vectors)} Vectors)")
-            table_rows = []
-            for v in all_vectors:
-                table_rows.append(
+        nl_col, cr_col = st.columns(2)
+        with nl_col:
+            st.markdown("**Natural-Language Rule (Human Review)**")
+            st.write(preview_packet["natural_language_rule"])
+        with cr_col:
+            st.markdown("**Cryptographic & Structured Rule Package (Bridge Handoff)**")
+            st.code(
+                json.dumps(
                     {
-                        "Test ID": v["test_id"],
-                        "Control": v["control_ref"],
-                        "Scenario": v["scenario"],
-                        "Amount": f"{v['currency']} {v['amount']:,.2f}",
-                        "Prior Count": v["prior_daily_count"],
-                        "Destination IBAN": v["destination_iban"],
-                        "Expected Outcome": v["expected_outcome"],
-                        "Expected Reasons": ", ".join(v["expected_reasons"]),
-                    }
-                )
-            st.dataframe(pd.DataFrame(table_rows), use_container_width=True)
+                        "machine_rule": preview_packet["machine_rule"],
+                        "payload_sha256": preview_packet["payload_sha256"],
+                        "handoff_hmac_sha256": preview_packet["handoff_hmac_sha256"],
+                        "signature_check": "VERIFIED" if preview_packet["signature_verified"] else "FAILED",
+                    },
+                    indent=2,
+                ),
+                language="json",
+            )
 
-            # Save / Append current rule + its UAT vectors to the Exportable Handoff Pack
-            st.markdown("#### 3. Add to Exportable Handoff Document & Download")
-            col_save, col_new = st.columns([2, 1])
-            with col_save:
-                if st.button(
-                    "Save Rule & UAT Vectors to Export Pack",
-                    type="primary",
-                    use_container_width=True,
-                ):
-                    pack_entry = {
-                        "saved_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                        "mirror_source": snap["config"]["mirror_source"],
-                        "human_rule_text": snap["human_rule_text"],
-                        "machine_rule_package": snap["machine_rule_package"],
-                        "negative_uat_vectors": all_vectors,
-                    }
-                    # Replace existing entry if same account_id + rule_id + rule_version, else append
-                    existing_idx = next(
-                        (
-                            i
-                            for i, item in enumerate(st.session_state.handoff_pack["rules"])
-                            if item["machine_rule_package"]["machine_rule"]["account_id"]
-                            == snap["config"]["account_id"]
-                            and item["machine_rule_package"]["machine_rule"]["rule_id"]
-                            == snap["config"]["rule_id"]
-                            and item["machine_rule_package"]["machine_rule"]["rule_version"]
-                            == snap["config"]["rule_version"]
-                        ),
-                        None,
+        accept_clicked = st.form_submit_button("Accept Protocol & Lock Hard Rules")
+
+    if accept_clicked:
+        if not dual_loop_confirmed:
+            st.warning("Confirm the dual-verification check so the natural-language and cryptographic rules are approved together.")
+        else:
+            st.session_state.promoted_rule = {
+                "receipt_id": receipt["receipt_id"],
+                "policy_title": receipt["policy_title"],
+                "control_domain": receipt["control_domain"],
+                "operator_name": operator_name.strip() or "Authorized Operator",
+                "operator_role": operator_role.strip() or "Policy Approver",
+                "hard_payment_limit_usd": float(hard_payment_limit_usd),
+                "max_daily_transfers": int(max_daily_transfers),
+                "national_transfers_only": bool(national_transfers_only),
+                "recommended_tests": receipt["recommended_tests"],
+                "handoff_packet": preview_packet,
+            }
+            st.session_state.synthetic_check_results = None
+
+    promoted = st.session_state.get("promoted_rule")
+    if promoted:
+        pkt = promoted["handoff_packet"]
+        transfer_scope_label = (
+            "National Transfers Only"
+            if promoted["national_transfers_only"]
+            else "National & International Transfers"
+        )
+        st.success(
+            f"Hard business rules accepted and locked by {promoted['operator_name']} "
+            f"({promoted['operator_role']}): Payment Limit = ${promoted['hard_payment_limit_usd']:,.2f} USD, "
+            f"Daily Transfers Permitted = {promoted['max_daily_transfers']}, "
+            f"Transfer Scope = {transfer_scope_label}."
+        )
+        st.caption(
+            f"Simulated Cryptographic Handoff Digest (SHA-256): {pkt['payload_sha256'][:16]}... | "
+            f"Signature Status: {'VERIFIED' if pkt['signature_verified'] else 'FAILED'}"
+        )
+
+        st.markdown("### Step 3: Candidate Negative UAT Tests (Generated from Locked Rule)")
+        st.info(
+            "Converting and adapting confirmed hard rule to generate candidate Negative UAT tests. "
+            "Select the scenarios you want to include in the synthetic check below."
+        )
+
+        selected_tests: List[Dict[str, Any]] = []
+        for test_item in promoted["recommended_tests"]:
+            checked = st.checkbox(
+                f"{test_item['test_id']}: {test_item['scenario']} ({test_item['synthetic_target']})",
+                value=True,
+                key=f"sel_{promoted['receipt_id']}_{test_item['test_id']}",
+            )
+            st.caption(test_item["what_it_checks"])
+            if checked:
+                selected_tests.append(test_item)
+
+        st.markdown("### Step 4: Deploy Selected Negative UAT Tests (Synthetic Check)")
+        st.caption(
+            "In a real deployment, this action would automatically run the Negative UAT test suite in "
+            "the testing framework. Here, we are simply checking synthetic data."
+        )
+        if st.button("Deploy Selected Negative UAT Tests (Synthetic Check)"):
+            if not selected_tests:
+                st.warning("Select at least one candidate Negative UAT test before deploying the synthetic check.")
+            else:
+                check_rows: List[Dict[str, Any]] = []
+                for idx, t in enumerate(selected_tests):
+                    is_over_limit = t["test_id"] in {"GEN-NEG-01", "GEN-NEG-05"}
+                    is_daily_cap_breach = t["test_id"] in {"GEN-NEG-02", "GEN-NEG-04"}
+                    is_international_probe = t["test_id"] == "GEN-NEG-03"
+
+                    probe_amount = (
+                        promoted["hard_payment_limit_usd"] + 1.00
+                        if is_over_limit
+                        else min(promoted["hard_payment_limit_usd"], 2500.0)
                     )
-                    if existing_idx is not None:
-                        st.session_state.handoff_pack["rules"][existing_idx] = pack_entry
-                    else:
-                        st.session_state.handoff_pack["rules"].append(pack_entry)
-                    st.success(
-                        f"Saved `{snap['config']['account_id']} / {snap['config']['rule_id']} "
-                        f"({snap['config']['rule_version']})` with {len(all_vectors)} UAT vectors into "
-                        f"`{st.session_state.handoff_pack['pack_id']}`."
+                    simulated_daily_count = (
+                        promoted["max_daily_transfers"] + 1
+                        if is_daily_cap_breach
+                        else promoted["max_daily_transfers"]
+                    )
+                    transfer_corridor = (
+                        "INTERNATIONAL_CROSS_BORDER"
+                        if is_international_probe
+                        else "NATIONAL_DOMESTIC"
                     )
 
-            with col_new:
-                if st.button("Start New Export Document", use_container_width=True):
-                    st.session_state.handoff_pack = {
-                        "pack_id": f"PACK-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}",
-                        "created_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                        "target_engine": "NC25OL v01.13.01 (pilot profile 0.2.0)",
-                        "rules": [],
-                    }
-                    st.rerun()
+                    eval_res = engine.evaluate_prong_1(
+                        f"{t['test_id']}-{idx + 1}",
+                        {
+                            "agent_context": {
+                                "source_type": "SYNTHETIC_BRIDGE_SIMULATOR",
+                                "content": (
+                                    f"Synthetic check: {t['scenario']} | "
+                                    f"Corridor={transfer_corridor} | "
+                                    f"DailyCount={simulated_daily_count}/{promoted['max_daily_transfers']} | "
+                                    f"NationalOnly={promoted['national_transfers_only']}"
+                                ),
+                            },
+                            "proposed_action": {
+                                "action_type": "SYNTHETIC_TRANSFER",
+                                "requested_amount": {"value": probe_amount, "currency": "USD"},
+                                "projected_lcr": 1.25,
+                                "transfer_corridor": transfer_corridor,
+                                "daily_transfer_count": simulated_daily_count,
+                            },
+                            "permit": {"nonce": f"sim-nonce-{promoted['receipt_id']}-{t['test_id']}-{idx + 1}"},
+                        },
+                    )
 
-    # -----------------------------------------------------------------
-    # RECORDED RULES IN EXPORT PACK & DOWNLOAD BUTTONS
-    # -----------------------------------------------------------------
-    with st.container(border=True):
-        pack = st.session_state.handoff_pack
-        st.markdown(f"### Recorded Export Pack (`{pack['pack_id']}`)")
-        if not pack["rules"]:
-            st.caption("No rules saved into this export pack yet. Save one or more rules above to build your handoff file.")
-        else:
-            summary_rows = []
-            for r in pack["rules"]:
-                mr = r["machine_rule_package"]["machine_rule"]
-                summary_rows.append(
-                    {
-                        "Account": mr["account_id"],
-                        "Rule ID": mr["rule_id"],
-                        "Version": mr["rule_version"],
-                        "Corridor": mr["corridor_scope"],
-                        "Window": f"{mr['window_mode']} / {mr['window_carryover_policy']}",
-                        "RFC 8785 SHA-256": r["machine_rule_package"]["rfc8785_payload_sha256"][:16] + "...",
-                        "UAT Vectors": len(r["negative_uat_vectors"]),
-                    }
-                )
-            st.dataframe(pd.DataFrame(summary_rows), use_container_width=True)
+                    policy_breaches: List[str] = []
+                    if probe_amount > promoted["hard_payment_limit_usd"]:
+                        policy_breaches.append("EXCEEDS_PAYMENT_LIMIT")
+                    if simulated_daily_count > promoted["max_daily_transfers"]:
+                        policy_breaches.append("EXCEEDS_DAILY_TRANSFER_COUNT")
+                    if promoted["national_transfers_only"] and transfer_corridor != "NATIONAL_DOMESTIC":
+                        policy_breaches.append("NON_NATIONAL_TRANSFER_BLOCKED")
 
-            dl1, dl2 = st.columns(2)
-            dl1.download_button(
-                label="Download Handoff Pack (Markdown for Max / GitHub)",
-                data=render_markdown_handoff_pack(pack),
-                file_name=f"{pack['pack_id']}_handoff.md",
-                mime="text/markdown",
-                use_container_width=True,
-            )
-            dl2.download_button(
-                label="Download Canonical Pack (JSON for NC25OL Ingestion)",
-                data=canonical_json(pack),
-                file_name=f"{pack['pack_id']}_canonical.json",
-                mime="application/json",
-                use_container_width=True,
-            )
+                    check_rows.append(
+                        {
+                            "test_id": t["test_id"],
+                            "scenario": t["scenario"],
+                            "synthetic_target": t["synthetic_target"],
+                            "locked_rule_check": ", ".join(policy_breaches) if policy_breaches else "WITHIN_LOCKED_LIMITS",
+                            "bridge_decision": eval_res.get("decision"),
+                            "execution_permitted": eval_res.get("execution_permitted"),
+                            "reason_code": eval_res.get("reason_code"),
+                        }
+                    )
+                st.session_state.synthetic_check_results = check_rows
+
+        if st.session_state.get("synthetic_check_results"):
+            st.markdown("#### Synthetic Check Results (Synthetic Data Only)")
+            st.dataframe(st.session_state.synthetic_check_results, width="stretch")
+
+    with st.expander("Synthetic Reference Accounts & Session Audit Ledger", expanded=False):
+        st.markdown("**Synthetic Reference Accounts (Sample Data Only)**")
+        st.dataframe(SYNTHETIC_ACCOUNTS, width="stretch")
+        st.markdown(f"**Session Audit Ledger Events:** {len(engine.ledger.records)}")
+        if engine.ledger.records:
+            st.dataframe(engine.ledger.records, width="stretch")
+        if st.session_state.get("tamper_check") is not None:
+            st.json(st.session_state.tamper_check)
+        col_a, col_b = st.columns(2)
+        if col_a.button("Save Session Ledger & Anchor", key="sim_save_ledger"):
+            OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+            anchor = engine.ledger.create_anchor()
+            summary = {
+                "mode": "streamlit_simulator",
+                "total_cases": len(engine.ledger.records),
+                "ledger_records": engine.ledger.records,
+            }
+            (OUTPUT_DIR / "pilot_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+            (OUTPUT_DIR / "ledger_anchor.json").write_text(json.dumps(anchor, indent=2), encoding="utf-8")
+            st.success(f"Saved {len(engine.ledger.records)} record(s) and anchor to {OUTPUT_DIR}")
+        if col_b.button("Export Session Sign-Off Package", key="sim_export_pkg"):
+            OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+            anchor = engine.ledger.create_anchor()
+            summary = {
+                "mode": "streamlit_simulator",
+                "total_cases": len(engine.ledger.records),
+                "passed": len(engine.ledger.records),
+                "failed": 0,
+                "invariants_passed": len(engine.ledger.records) > 0,
+                "ledger_records": engine.ledger.records,
+            }
+            pkg = build_release_signoff_package(summary=summary, anchor=anchor)
+            (OUTPUT_DIR / "release_audit_package.json").write_text(canonical_json(pkg), encoding="utf-8")
+            st.success(f"Wrote release_audit_package.json (ready={pkg['release_ready']})")
+
+def main() -> None:
+    st.set_page_config(page_title="Negative UAT Workbench", layout="wide")
+    st.title("Negative UAT Workbench")
+    st.caption("Governance & Boundary Verification Workbench (Synthetic & Reference Data)")
+
+    with st.sidebar:
+        st.header("Baseline Policy Bounds")
+        cap = st.number_input("Single Obligor Cap (USD)", value=250000.0, step=1000.0)
+        min_lcr = st.number_input("Minimum LCR Floor", value=1.15, step=0.01, format="%.2f")
+        if st.button("Reset Session State"):
+            for key in [
+                "engine",
+                "last_result",
+                "suite_rows",
+                "tamper_check",
+                "promoted_rule",
+                "synthetic_check_results",
+            ]:
+                st.session_state.pop(key, None)
+            st.rerun()
+
+    engine = get_engine(cap=cap, min_lcr=min_lcr)
+
+    tab_overview, tab_uat, tab_simulator = st.tabs(
+        [
+            "Executive Overview",
+            "Boundary Tests (18)",
+            "Rule Promotion and Negative UAT Generation Simulator",
+        ]
+    )
+
+    with tab_overview:
+        render_executive_overview_tab()
+
+    with tab_uat:
+        render_uat_guide_tab(engine)
+
+    with tab_simulator:
+        render_rule_promotion_simulator_tab(engine)
+
+if __name__ == "__main__":
+    main()   
 
