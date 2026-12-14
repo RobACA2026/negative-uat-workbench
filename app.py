@@ -104,14 +104,19 @@ WINDOW_MODE_OPTIONS = [
     "ROLLING_24H",
 ]
 
+WINDOW_MODE_LABELS: Dict[str, str] = {
+    "UTC_CALENDAR_DAY": "Midnight UTC Reset (Daily Clock)",
+    "ROLLING_24H": "24-Hour Rolling / Quiet Window (Moving 24h)",
+}
+
 WINDOW_MODE_DESCRIPTIONS: Dict[str, str] = {
     "UTC_CALENDAR_DAY": (
-        "Calendar Day (Midnight UTC Reset): Daily transfer counts reset at 00:00:00 UTC each day, "
-        "matching standard daily cutover reporting."
+        "Resets daily transfer counts at 00:00 UTC each day. Having a fixed midnight boundary makes "
+        "it clear when a new day starts and when rule updates take effect cleanly."
     ),
     "ROLLING_24H": (
-        "Rolling 24-Hour Window: Each transfer looks back 24 hours from its timestamp; capacity "
-        "frees up only as earlier transfers age past 24 hours."
+        "Looks back 24 hours from each transfer rather than resetting at midnight. Because the window "
+        "moves with each event, capacity frees up 24 hours after earlier activity rather than at a fixed clock cutover."
     ),
 }
 
@@ -120,14 +125,19 @@ WINDOW_CARRYOVER_OPTIONS = [
     "CARRY_FORWARD",
 ]
 
+WINDOW_CARRYOVER_LABELS: Dict[str, str] = {
+    "BOUNDARY_EFFECTIVE_ONLY": "Start Fresh at Next Boundary (Clean Rule Cutover)",
+    "CARRY_FORWARD": "Carry Prior Window Forward",
+}
+
 WINDOW_CARRYOVER_DESCRIPTIONS: Dict[str, str] = {
     "BOUNDARY_EFFECTIVE_ONLY": (
-        "New Boundary Only (No Carryover): Rule updates and limit resets take effect cleanly from "
-        "the boundary forward without pulling prior window allowance across."
+        "Applies rule updates and resets only at a defined window boundary so a new rule version "
+        "starts cleanly without mixing old and new behavior mid-window. Works best with a fixed UTC boundary."
     ),
     "CARRY_FORWARD": (
-        "Carry Forward Across Boundary: Unspent allowance or prior window state carries forward "
-        "into the next period according to the rule schedule."
+        "Carries prior window counts or allowances into the next period instead of resetting to zero at "
+        "the boundary."
     ),
 }
 
@@ -292,16 +302,20 @@ def build_human_rule_text(cfg: Dict[str, Any]) -> str:
         if cfg["dual_authorisation_required"]
         else f"Single authorisation (Approver: {cfg['approver_role']})."
     )
-    boundary_note = (
-        "resets at midnight UTC"
+    reset_text = (
+        "resets at midnight UTC each day"
         if cfg["window_mode"] == "UTC_CALENDAR_DAY"
-        else "uses a rolling 24-hour window"
+        else "uses a moving 24-hour window"
+    )
+    carryover_text = (
+        "starts fresh at the next boundary"
+        if cfg["window_carryover_policy"] == "BOUNDARY_EFFECTIVE_ONLY"
+        else "carries prior window state forward"
     )
     return (
         f"Rule {cfg['receipt_id']} (Account Type: {cfg['account_type']}): Allow {scope_text} up to "
         f"GBP {int(cfg['max_single_payment_gbp']):,} per single transfer and "
-        f"{int(cfg['max_daily_transfers'])} transfer(s) per {cfg['window_mode']} window [{boundary_note}] "
-        f"with carryover policy {cfg['window_carryover_policy']}. {dual_text} "
+        f"{int(cfg['max_daily_transfers'])} transfer(s) per window ({reset_text}; {carryover_text}). {dual_text} "
         f"Active from {cfg['valid_from']} to {cfg['valid_until']}. "
         f"Authored by {cfg['test_author_role']} and approved by {cfg['approver_role']}."
     )
@@ -873,34 +887,36 @@ with tab3:
             key="b_nat_custom",
         )
         window_mode = r2c3.selectbox(
-            "Window Mode",
+            "When Daily Limit Resets (Window Mode)",
             options=WINDOW_MODE_OPTIONS,
             index=0,
-            format_func=lambda m: (
-                "Calendar Day (Midnight UTC Reset)"
-                if m == "UTC_CALENDAR_DAY"
-                else "Rolling 24-Hour Window"
-            ),
+            format_func=lambda m: WINDOW_MODE_LABELS[m],
             key="b_win_custom",
         )
         window_carryover_policy = r2c4.selectbox(
-            "Window Carryover Policy",
+            "Rule Update / Carryover Behavior",
             options=WINDOW_CARRYOVER_OPTIONS,
             index=0,
-            format_func=lambda p: (
-                "New Boundary Only (No Carryover)"
-                if p == "BOUNDARY_EFFECTIVE_ONLY"
-                else "Carry Forward Across Boundary"
-            ),
+            format_func=lambda p: WINDOW_CARRYOVER_LABELS[p],
             key="b_carry_custom",
         )
 
-        # v2-01 & v2-02: Plain-business explanations directly beneath Window Mode & Window Carryover Policy
+        # Plain-business explanations directly beneath Window Mode & Rule Update / Carryover Behavior
         w_exp1, w_exp2 = st.columns(2)
         with w_exp1:
-            st.caption(f"**What Window Mode means:** {WINDOW_MODE_DESCRIPTIONS[window_mode]}")
+            st.caption(f"**{WINDOW_MODE_LABELS[window_mode]}:** {WINDOW_MODE_DESCRIPTIONS[window_mode]}")
         with w_exp2:
-            st.caption(f"**What Carryover Policy means:** {WINDOW_CARRYOVER_DESCRIPTIONS[window_carryover_policy]}")
+            st.caption(
+                f"**{WINDOW_CARRYOVER_LABELS[window_carryover_policy]}:** "
+                f"{WINDOW_CARRYOVER_DESCRIPTIONS[window_carryover_policy]}"
+            )
+
+        if window_mode == "ROLLING_24H" and window_carryover_policy == "BOUNDARY_EFFECTIVE_ONLY":
+            st.caption(
+                "Note on pairing: A rolling 24-hour window does not have a fixed clock boundary; "
+                "for clean boundary-based rule updates, business rules typically pair "
+                "**Midnight UTC Reset (Daily Clock)** with **Start Fresh at Next Boundary**."
+            )
 
         st.markdown("**Rule Validity Window (UTC)**")
         vw1, vw2, vw3, vw4 = st.columns(4)
@@ -1002,7 +1018,6 @@ with tab3:
                 "**Generate Rule & Negative UAT Check**."
             )
         else:
-            # v2-03: Restore Dual-Verification Check
             dual_verified = st.checkbox(
                 "Dual-Verification Check: I confirmed the natural-language rule and cryptographic rule match before locking.",
                 value=True,
@@ -1020,14 +1035,16 @@ with tab3:
                 st.write(f"- **Receipt ID:** `{mr['receipt_id']}`")
                 st.write(f"- **Max Single Transfer:** `GBP {mr['max_single_payment_gbp']:,}`")
                 st.write(f"- **Max Transfers Per Window:** `{mr['max_daily_transfers']}`")
-                st.write(f"- **Window Mode:** `{mr['window_mode']}`")
-                st.write(f"- **Window Carryover Policy:** `{mr['window_carryover_policy']}`")
+                st.write(f"- **Window Reset Rule:** `{WINDOW_MODE_LABELS.get(mr['window_mode'], mr['window_mode'])}` (`{mr['window_mode']}`)")
+                st.write(
+                    f"- **Rule Update Behavior:** `{WINDOW_CARRYOVER_LABELS.get(mr['window_carryover_policy'], mr['window_carryover_policy'])}` "
+                    f"(`{mr['window_carryover_policy']}`)"
+                )
                 st.write(f"- **Dual Authorisation Required:** `{mr['dual_authorisation_required']}`")
                 st.write(f"- **Domestic GB Only:** `{mr['national_transfers_only']}`")
                 st.write(f"- **Valid From (UTC):** `{ag.get('valid_from', '')}`")
                 st.write(f"- **Valid Until (UTC):** `{ag.get('valid_until', '')}`")
 
-            # v2-04: Standard Cryptographic Bridge Handoff first, with optional NC25OL button
             with right_col:
                 st.markdown("**Cryptographic & Structured Rule Package (Bridge Handoff)**")
                 st.code(json.dumps(h, indent=2), language="json")
@@ -1057,7 +1074,6 @@ with tab3:
         else:
             dual_verified = bool(st.session_state.get("v2_dual_verification_check", True))
 
-            # v2-07: Active rule summary banner at the top of the suite
             st.markdown("**Active Rule Under Test**")
             st.info(snap["human_rule_text"])
 
@@ -1065,7 +1081,6 @@ with tab3:
             tx_results, tx_summary = evaluate_rule_against_transfers(snap["bridge_handoff"], all_transfers)
             standalone_code = render_standalone_test_code(snap["bridge_handoff"], all_transfers)
 
-            # v2-05 & v2-06: Rule-evaluation metrics (no structural budget deduction from rule creation)
             m1, m2, m3 = st.columns(3)
             m1.metric("Test Cases Evaluated", tx_summary["total_cases"])
             m2.metric("In Scope (Passes Rule)", tx_summary["in_scope_count"])
@@ -1111,7 +1126,6 @@ with tab3:
                 )
             st.dataframe(pd.DataFrame(df_rows), use_container_width=True)
 
-            # Toggleable Standalone Verification Script
             script_btn_label = (
                 "Hide Standalone Verification Script"
                 if st.session_state.standalone_script_visible
